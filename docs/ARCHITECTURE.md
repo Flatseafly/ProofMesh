@@ -21,12 +21,13 @@
 
 ## MCP 工具
 
-`tools/list` 向 Prover 列出下表的 14 个工具，向 Planner 和 Admin 默认列出 26 个工具（开启 `--allow-agent-approve-replan` 后开放 `review_replan_proposal`，共 27 个）。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
+`tools/list` 向 Prover 列出下表的 15 个工具，向 Planner 和 Admin 默认列出 27 个工具（开启 `--allow-agent-approve-replan` 后开放 `review_replan_proposal`，共 28 个）。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
 
 | 工具 | 输入与返回值 |
 | --- | --- |
 | `post_note` | 输入 `task_id, content`，可选 `kind, node_id, agent_id`。返回已写入的公告。 |
 | `list_notes` | 输入 `task_id`，可按 `kind, node_id` 过滤，用 `since_id` 增量读取。 |
+| `list_failure_history` | 显式只读检索任务内保留的失败经验，可按 `node_id, version, failure_class, strategy_fingerprint` 精确过滤；`limit` 为 1–50，`before_id` 向旧记录翻页。 |
 | `list_open_nodes` | 输入 `task_id`。返回可认领节点列表，含标识、父节点、命题及状态。 |
 | `propose_replan` | 提交经 Lean L1 检查的替换胶水与 1–8 个保留/新增子节点，交给 Planner 审批。 |
 | `list_replan_proposals` | 列出任务的重新拆分提案，可按审批状态过滤。 |
@@ -63,6 +64,10 @@ Planner 可直接用 MCP 完成整个任务：
 交接字段在保存与读取时均清除控制字符、零宽和双向显示标记。认领响应通过 `peer_data_policy` 标记失败记录及 checkpoint 为不可信数学线索。
 
 失败类别为 `STATEMENT_FALSE`、`HYPOTHESIS_WEAK`、`MISSING_HYPOTHESIS`、`MISSING_MATHLIB_LEMMA`、`TACTIC_TIMEOUT`、`OOM_BLOWUP`、`LOCAL_STUCK`。每节点每版本最多保留 32 条，按最近记录取四个不同的“失败类别、策略指纹”组合。诊断最多 300 字符。`[COMPILER-VERIFIED]` 来自服务器记录的本轮最近一次实际编译失败，`[AGENT-HYPOTHESIS]` 保存成员的解释和建议。编译失败本身无法证明数学命题为假。模型族由团队客户端申报，`unknown` 不参与熔断计数。
+
+`list_failure_history` 与任务公告使用相同的参与者读取权限和任务/节点范围验证，不提供跨任务查询。返回当前和旧版本保留记录（含 PRUNED 节点），不做策略去重；按记录 ID 降序，默认 20 条、最多 50 条，`next_before_id` 非空时将其作为下一页的 `before_id`。ID 是数据库记录标识，不是时间戳或持久游标；并发写入、去重、容量淘汰以及 SQLite ID 重用使分页不是快照。只读取仍保留的记录。
+
+所有返回文本线索沿用 `spotlight_untrusted` 和 `peer_policy`；精确匹配使用存储的原始指纹（不含输出的边界标记），类别和指纹均为自报标签。`version` 是来源版本，`current_version` 仅用于区分来源是否仍为当前版本；不返回命题签名，因为缓存没有保存历史完整签名。每条返回的文本线索按字段截断，`truncated_fields` 列出被截断字段。编译证据与自报内容分别投影，空编译字段表示没有保留诊断，不是证明。`reference_only=true`：不得将任何历史记录当成数学反例、当前版本投票或自动封禁依据。该工具只读数学业务数据，不更新任务、节点、租约、失败记录、验证记录或贡献会话，不改变派发或失败升级，不增加认领上下文。认证、动态令牌使用时间和成员在线状态按现有 MCP 规则正常登记。任务 ID 输入最多 512 字节、指纹最多 96 字符。
 
 ## 客户端接入
 

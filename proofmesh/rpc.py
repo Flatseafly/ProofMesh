@@ -18,6 +18,7 @@ PROVER_TOOLS = {
     "get_model_tiers": "Read the Host math-capability catalog and optionally classify a model_id.",
     "post_note": "Share a task-wide mathematical hint, blocker or question. Planners and admins can broadcast guidance.",
     "list_notes": "Read chronological task notes, optionally filtered by kind, node and exclusive note ID cursor.",
+    "list_failure_history": "Read retained task-scoped failure evidence across nodes and versions; reference only, never a vote.",
     "list_open_nodes": "List claimable nodes in a task.",
     "claim_next_node": "Lease the highest ranked open node across eligible tasks.",
     "claim_node": "Lease an open node and fetch its standalone template, failure history and checkpoint.",
@@ -90,11 +91,15 @@ def tool_definition(name):
             schema["enum"] = list(NOTE_KINDS)
         elif key == "since_id":
             schema = {"type": "integer", "minimum": 0}
+        elif name == "list_failure_history" and key in ("version", "before_id"):
+            schema = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
+        elif name == "list_failure_history" and key in ("task_id", "node_id", "strategy_fingerprint"):
+            schema["maxLength"] = {"task_id": 512, "node_id": 80, "strategy_fingerprint": 96}[key]
         elif key in ("priority", "limit"):
             schema = {"type": "integer", "minimum": 1}
             if key == "priority":
                 schema["maximum"] = 100
-            elif name == "list_notes":
+            elif name in ("list_notes", "list_failure_history"):
                 schema["maximum"] = 50
         elif key in ("release", "dispatch_enabled"):
             schema = {"type": "boolean"}
