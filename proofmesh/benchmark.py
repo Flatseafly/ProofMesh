@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -34,8 +35,21 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def parse_json(data):
+    def reject_constant(value):
+        raise ValueError(f"non-finite JSON number: {value}")
+
+    def finite_float(value):
+        result = float(value)
+        if not math.isfinite(result):
+            reject_constant(value)
+        return result
+
+    return json.loads(data, parse_constant=reject_constant, parse_float=finite_float)
+
+
 def read_json(path):
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    return parse_json(path.read_text(encoding="utf-8-sig"))
 
 
 def write_json(path, payload):
@@ -90,7 +104,7 @@ def load(root, benchmark_id):
     folder = root / benchmark_id
     require(not folder.is_symlink(), "benchmark directory must not be a symlink")
     raw = (folder / "benchmark.json").read_bytes()
-    manifest = json.loads(raw)
+    manifest = parse_json(raw)
     require(type(manifest["schema_version"]) is int and manifest["schema_version"] == 1, "unknown schema version")
     require(manifest["benchmark_id"] == benchmark_id, "benchmark id does not match directory")
     for field in ("description", "difficulty", "isolation", "source", "publication"):
@@ -107,6 +121,8 @@ def load(root, benchmark_id):
         require(isinstance(names, list) and names and all(matches(DECLARATION_NAME, n) for n in names)
                 and len(set(names)) == len(names), "invalid import or declaration list")
     require(set(contract["roots"]) <= set(contract["reference_audits"]), "reference audits do not cover roots")
+    require(set(contract["reference_audits"]).isdisjoint(contract["certificates"]),
+            "reference declarations and contract certificates must be distinct")
     require(set(manifest["axiom_allowlist"]) == STANDARD_AXIOMS, "invalid axiom allowlist")
     for spec in (manifest["task"], contract["checks"]):
         asset(folder, spec)
@@ -247,6 +263,7 @@ def experiment_config(path):
     require(isinstance(nodes, list), "decomposition nodes must be an array")
     graph = {}
     for node in nodes:
+        require(isinstance(node, dict), "decomposition node must be an object")
         name, dependencies = node["id"], node.get("depends_on", [])
         require(matches(IDENTIFIER, name) and name not in graph, "invalid or duplicate decomposition node id")
         require(isinstance(dependencies, list) and all(matches(IDENTIFIER, dep) for dep in dependencies),
@@ -255,6 +272,11 @@ def experiment_config(path):
     require(all(dep in graph for deps in graph.values() for dep in deps), "unknown decomposition dependency")
     tuple(TopologicalSorter(graph).static_order())
     return config
+
+
+def successful_exit(record):
+    return (type(record.get("exit_code")) is int and record["exit_code"] == 0
+            and record.get("termination_signal") is None)
 
 
 def strict_diagnostics_clear(record):
@@ -330,7 +352,7 @@ def evaluate(args, folder, manifest, manifest_hash):
     if status == "VERIFIED":
         audits = set(contract["reference_audits" if reviewed else "roots"]) | set(contract["certificates"])
         reports = outcome.get("axioms", {})
-        if (outcome.get("exit_code") == 0 and counts["errors"] == 0
+        if (successful_exit(outcome) and counts["errors"] == 0
                 and outcome.get("compiler_invoked") is True and audits <= reports.keys()
                 and all(set(uses) <= STANDARD_AXIOMS for uses in reports.values())
                 and strict_diagnostics_clear(outcome)):
@@ -386,6 +408,10 @@ def validate_record(row, registry, evidence_dir):
             require(not passed, "STRICT_PASS requires a launcher invocation")
             require(row.get("exit_code") is None and row.get("termination_signal") is None,
                     "launcher not invoked cannot have a process exit code or signal")
+    if row.get("termination_signal") is not None:
+        signum = row["termination_signal"]
+        require(type(signum) is int and signum > 0 and type(row.get("exit_code")) is int
+                and row["exit_code"] == -signum, "termination signal conflicts with process exit code")
     compiled = status in {"COMPILE_FAILED", "AUDIT_FAILED", "TIMEOUT", "RESOURCE_LIMIT",
                           "ROOT_MISSING", "CONTRACT_MISMATCH", "SEMANTIC_REVIEW_REQUIRED"}
     if no_compile:
@@ -451,8 +477,7 @@ def validate_record(row, registry, evidence_dir):
         require(origin in REAL_ORIGINS, "only real verifier records may claim STRICT_PASS")
         require("compiler_invoked" not in row or row["compiler_invoked"] is True,
                 "STRICT_PASS requires compiler_invoked=true when provided")
-        require(type(row.get("exit_code")) is int and row["exit_code"] == 0
-                and type(row.get("errors")) is int and row["errors"] == 0,
+        require(successful_exit(row) and type(row.get("errors")) is int and row["errors"] == 0,
                 "STRICT_PASS requires successful compilation and zero errors")
         require(strict_diagnostics_clear(row), "STRICT_PASS requires complete diagnostics and no axiom report issues")
         _, manifest, _ = load(registry, row["benchmark_id"])
@@ -572,9 +597,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         result = dispatch(args)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        serialized = json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, subprocess.SubprocessError) as exc:
         result = dict(status="ENV_BLOCKED" if args.action == "environment" else "INVALID", reason=str(exc))
-    print(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2))
+        serialized = json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2)
+    print(serialized)
     return 0 if not isinstance(result, dict) or result.get("status") in {"OK", "STRICT_PASS"} else 1
 
 

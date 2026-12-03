@@ -302,6 +302,38 @@ def _terminate_compiler_tree(process, job):
             pass
 
 
+def _posix_exit_observer(pid):
+    """Observe exit without reaping the child; its PID still belongs to us.
+
+    Linux and other waitid platforms use WNOWAIT. BSD/macOS Python builds
+    without waitid can observe the same event via kqueue.
+    """
+    if all(hasattr(os, name) for name in ("waitid", "P_PID", "WEXITED", "WNOWAIT")):
+        def exited():
+            result = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            return result is not None and result.si_pid == pid
+
+        return exited, lambda: None
+
+    import select
+    if not hasattr(select, "kqueue"):
+        raise OSError("safe compiler process-group cleanup requires waitid(WNOWAIT) or kqueue")
+    queue = select.kqueue()
+    try:
+        event = select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                              flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                              fflags=select.KQ_NOTE_EXIT)
+        try:
+            queue.control([event], 0, 0)
+        except ProcessLookupError:
+            # The child already exited; we have not reaped it.
+            return lambda: True, queue.close
+        return lambda: bool(queue.control(None, 1, 0)), queue.close
+    except BaseException:
+        queue.close()
+        raise
+
+
 def _available_pipe_reader(pipe):
     """Return a nonblocking reader: None means no bytes yet, b'' means EOF.
 
@@ -382,6 +414,29 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
     with process:
         reader = None
         peak = None
+        close_observer = None
+        owns_pid = True
+        tree_cleaned = False
+
+        def clean_tree():
+            nonlocal tree_cleaned
+            if not tree_cleaned:
+                # Never signal a process group after reaping its leader.
+                if job is not None or (owns_pid and process.returncode is None):
+                    _terminate_compiler_tree(process, job)
+                tree_cleaned = True
+
+        def reap():
+            nonlocal peak
+            if process.returncode is not None or not owns_pid:
+                return
+            if use_wait4:
+                _, status, usage = os.wait4(process.pid, 0)
+                process.returncode = os.waitstatus_to_exitcode(status)
+                divisor = 1024 ** 2 if sys.platform == "darwin" else 1024
+                peak = round(usage.ru_maxrss / divisor, 2)
+            else:
+                process.wait()
 
         def drain_remaining():
             # No blocking reads: a descendant may have escaped the group or
@@ -412,6 +467,8 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
                     raise
             if on_invoke is not None:
                 on_invoke(cmd)
+            if job is None:
+                exited, close_observer = _posix_exit_observer(process.pid)
             deadline = time.monotonic() + timeout
             if max_output_bytes is not None:
                 reader = _available_pipe_reader(process.stdout)
@@ -423,33 +480,32 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
                     reader = None
                 elif chunk:
                     keep_chunk(chunk)
-                if process.returncode is None:
-                    if use_wait4:
-                        # Attribute peak RSS to this child, even during parallel runs.
-                        pid, status, usage = os.wait4(process.pid, os.WNOHANG)
-                        if pid:
-                            process.returncode = os.waitstatus_to_exitcode(status)
-                            divisor = 1024 ** 2 if sys.platform == "darwin" else 1024
-                            peak = round(usage.ru_maxrss / divisor, 2)
-                    else:
-                        process.poll()
-                if process.returncode is not None:
-                    # Preserve the main process result. Descendants may keep
-                    # stdout open (or redirect it) after the launcher exits.
-                    code = process.returncode
-                    _terminate_compiler_tree(process, job)
+                try:
+                    finished = process.poll() is not None if job is not None else exited()
+                except ChildProcessError:
+                    # Another reaper took ownership; the PID is no longer safe
+                    # to signal. Propagate the error, never guess its status.
+                    owns_pid = False
+                    raise
+                if finished:
+                    # POSIX: leave the leader unreaped until group cleanup.
+                    # Windows: the Job Object holds a kernel handle, not a PID.
+                    clean_tree()
+                    reap()
                     drain_remaining()
-                    return code, peak
+                    return process.returncode, peak
                 if time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(cmd, timeout)
                 if not chunk:
                     time.sleep(0.02)
         except BaseException:
-            _terminate_compiler_tree(process, job)
-            process.wait()
+            clean_tree()
+            reap()
             drain_remaining()
             raise
         finally:
+            if close_observer is not None:
+                close_observer()
             if job is not None:
                 job.close()
 
@@ -852,12 +908,23 @@ class Verifier(VerificationChecks):
         return failures
 
     @staticmethod
+    def _has_source_diagnostic(diagnostic, source_path):
+        def key(path):
+            path = path.replace("\\", "/")
+            return path.casefold() if os.name == "nt" else path
+
+        source = key(source_path)
+        accepted = {source, source.rsplit("/", 1)[-1]}
+        return any(key(match[1]) in accepted for match in re.finditer(
+            r"^(.+?\.lean):\d+:\d+: (?:error|warning|info)(?=[:(])", diagnostic, re.M))
+
+    @staticmethod
     def _observe_lean_invocation(diagnostic, observed):
         """Record compiler evidence, not just successful spawning of Lake."""
         normalized = diagnostic.replace("\r\n", "\n").replace("\r", "\n")
         if f'"{LEAN_START_MARKER}" : String' in normalized.splitlines():
             evidence = "lean_marker"
-        elif re.search(r"(?:^|[/\\])Proof\.lean:\d+:\d+: (?:error|warning|info)(?=[:(])", normalized, re.M):
+        elif Verifier._has_source_diagnostic(normalized, observed.get("requested_command", ["Proof.lean"])[-1]):
             evidence = "lean_diagnostic"
         elif observed.get("axioms") or "ambiguous" in observed.get("axiom_report_issues", {}).values():
             evidence = "lean_axiom_report"

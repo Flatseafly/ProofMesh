@@ -108,7 +108,7 @@ def test_non_wait4_timeout_kills_child_and_finishes_diagnostics(tmp_path, parent
     ready = tmp_path / "child.pid"
     child = ("import os, sys, time; from pathlib import Path; "
              "print('child-ready', flush=True); "
-             "Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)")
+             "p = Path(sys.argv[1]); tmp = p.with_suffix('.tmp'); tmp.write_text(str(os.getpid())); os.replace(tmp, p); time.sleep(60)")
     parent = ("import subprocess, sys, time; from pathlib import Path; "
               "subprocess.Popen([sys.executable, '-S', '-c', sys.argv[1], sys.argv[2]]); "
               "print('parent-ready', flush=True); "
@@ -647,7 +647,7 @@ def test_verified_parts_cannot_overlap_axiom_issues(origin, issue):
 @pytest.mark.parametrize("local", [True, False])
 @pytest.mark.parametrize("bounded", [True, False])
 def test_successful_launcher_cleans_up_child_with_redirected_output(tmp_path, local, bounded):
-    child = "import os, sys, time; from pathlib import Path; Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)"
+    child = "import os, sys, time; from pathlib import Path; p = Path(sys.argv[1]); tmp = p.with_suffix('.tmp'); tmp.write_text(str(os.getpid())); os.replace(tmp, p); time.sleep(60)"
     ready = tmp_path / "child.pid"
     parent = ("import subprocess, sys, time; from pathlib import Path; "
               "subprocess.Popen([sys.executable, '-S', '-c', sys.argv[1], sys.argv[2]], "
@@ -781,7 +781,7 @@ def test_exited_launcher_drains_and_cleans_inherited_stdout(tmp_path, local, cod
     ready = tmp_path / "child.pid"
     child = ("import os, sys, time; from pathlib import Path; "
              "print('child output', flush=True); "
-             "Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)")
+             "p = Path(sys.argv[1]); tmp = p.with_suffix('.tmp'); tmp.write_text(str(os.getpid())); os.replace(tmp, p); time.sleep(60)")
     parent = ("import subprocess, sys, time; from pathlib import Path; "
               "subprocess.Popen([sys.executable, '-S', '-c', sys.argv[1], sys.argv[2]]); "
               "exec('while not Path(sys.argv[2]).exists(): time.sleep(0.02)'); "
@@ -809,3 +809,87 @@ def test_exited_launcher_bounded_drain_marks_incomplete_output(tmp_path, monkeyp
                                                cwd=tmp_path, timeout=5, local=False, max_output_bytes=4096,
                                                on_truncate=lambda: truncated.append(True))
     assert code == 0 and truncated == [True]
+
+
+@pytest.mark.parametrize("origin", ["historical_external", "local_lean"])
+def test_strict_pass_has_no_termination_signal(origin):
+    _, row = _reference_receipt()
+    row["origin"] = origin
+    for signum in (9, 0, -9, True, "9"):
+        with pytest.raises(ValueError, match="termination signal"):
+            benchmark.validate_record(dict(row, termination_signal=signum), benchmark.REGISTRY, None)
+    assert benchmark.validate_record(dict(row, termination_signal=None), benchmark.REGISTRY, None)["status"] == "STRICT_PASS"
+    row.update(status="ERROR", mathematical_target_passed=False, exit_code=-9, termination_signal=9,
+               verified_parts=[])
+    assert benchmark.validate_record(row, benchmark.REGISTRY, None)["termination_signal"] == 9
+    with pytest.raises(ValueError, match="termination signal"):
+        benchmark.validate_record(dict(row, termination_signal=15), benchmark.REGISTRY, None)
+
+
+@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e400", "-1e400"])
+@pytest.mark.parametrize("action", ["compare", "import-history"])
+def test_nonfinite_metadata_produces_structured_cli_error(tmp_path, capsys, number, action):
+    import json
+    _, row = _reference_receipt()
+    row["origin"] = "historical_external"
+    path = tmp_path / "receipt.json"
+    path.write_text(json.dumps(row)[:-1] + ', "extra": {"value": ' + number + '}}', encoding="utf-8")
+    output = tmp_path / "archive.json"
+    args = [action, str(path)] + (["--output", str(output)] if action == "import-history" else [])
+    assert benchmark.main(args) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["status"] == "INVALID"
+    assert not captured.err and not output.exists()
+
+
+def test_comparison_delta_overflow_is_structured(tmp_path, capsys):
+    import json
+    _, row = _reference_receipt()
+    path = tmp_path / "receipt.json"
+    benchmark.write_json(path, [dict(row, duration_ms=-1e308), dict(row, duration_ms=1e308)])
+    assert benchmark.main(["compare", str(path), "--baseline-index", "0"]) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["status"] == "INVALID"
+    assert not captured.err
+
+
+@pytest.mark.parametrize("source_path, diagnostic, expected", [
+    ("/tmp/proof.lean", "/tmp/proof.lean:1:1: error: unknown module prefix", True),
+    ("/tmp/proof.lean", "proof.lean:1:1: error: unknown module prefix", True),
+    ("/tmp/proof.lean", "/deps/proof.lean:1:1: error: unknown module prefix", None),
+    ("/tmp/Proof.lean", "/tmp/Proof.lean:1:1: error: invalid import", True),
+])
+def test_lean_start_diagnostics_follow_actual_source_path(source_path, diagnostic, expected):
+    observed = {"requested_command": ["lake", "env", "lean", source_path], "launcher_invoked": True}
+    Verifier._observe_lean_invocation(diagnostic, observed)
+    assert observed["compiler_invoked"] is expected
+
+
+@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "waitid"), reason="POSIX waitid ownership test")
+@pytest.mark.parametrize("local", [True, False])
+@pytest.mark.parametrize("mode", ["normal", "timeout"])
+def test_posix_group_cleanup_precedes_reaping(tmp_path, monkeypatch, local, mode):
+    killpg = os.killpg
+    events = []
+
+    def check(pid, sig):
+        # waitid with WNOWAIT works only while the process is still our child.
+        state = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        events.append((pid, state is not None))
+        killpg(pid, sig)
+
+    monkeypatch.setattr(os, "killpg", check)
+    with (tmp_path / "log").open("wb+") as output:
+        if mode == "normal":
+            code, _ = verifier_module.run_compiler([sys.executable, "-S", "-c", "pass"], output=output,
+                                                    cwd=tmp_path, timeout=5, local=local)
+            assert code == 0
+        else:
+            with pytest.raises(subprocess.TimeoutExpired):
+                verifier_module.run_compiler([sys.executable, "-S", "-c", "import time; time.sleep(60)"],
+                                             output=output, cwd=tmp_path, timeout=0.1, local=local)
+    assert len(events) == 1
+    pid, exited = events[0]
+    assert exited is (mode == "normal")
+    with pytest.raises(ChildProcessError):
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
