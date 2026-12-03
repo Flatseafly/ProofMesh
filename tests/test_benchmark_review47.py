@@ -502,7 +502,7 @@ def test_contract_classification_uses_only_generated_source_diagnostics(monkeypa
         contract = next(i for i, line in enumerate(lines, 1) if line.startswith("theorem cert"))
         root = next(i for i, line in enumerate(lines, 1) if line.startswith("#check _root_.root"))
         candidate = next(i for i, line in enumerate(lines, 1) if line.startswith("theorem root"))
-        audit = next(i for i, line in enumerate(lines, 1) if line.startswith("#print axioms"))
+        audit = next(i for i, line in enumerate(lines, 1) if line == "#print axioms _root_.cert")
         logs = {
             "dependency_only": f"/dependency/Other.lean:{contract}:1: error: type mismatch\n",
             "same_basename_dependency": f"/dependency/{path.name}:{contract}:1: error: type mismatch\n",
@@ -536,3 +536,88 @@ def test_import_word_in_comments_preserves_existing_goldbach_policy():
     source = "import  Mathlib\ntheorem root : True := True.intro\n-- import Mathlib\n"
     guard = check_lean_source(source, allowed_imports={"Mathlib"})
     assert not guard.ok and guard.imports == ["Mathlib"]
+
+
+@pytest.mark.parametrize("origin", ["historical_external", "local_lean"])
+@pytest.mark.parametrize("status", ["STRICT_PASS", "COMPILE_FAILED", "AUDIT_FAILED", "TIMEOUT",
+                                    "RESOURCE_LIMIT", "ROOT_MISSING", "CONTRACT_MISMATCH",
+                                    "SEMANTIC_REVIEW_REQUIRED", "ERROR", "INTERRUPTED", "TERMINAL_BLOCKED"])
+def test_launcher_false_cannot_claim_compilation(origin, status):
+    _, row = _reference_receipt()
+    row.update(origin=origin, status=status, launcher_invoked=False,
+               mathematical_target_passed=status == "STRICT_PASS")
+    del row["compiler_invoked"]
+    if status != "STRICT_PASS":
+        row.update(exit_code=1, axioms={}, verified_parts=[])
+    with pytest.raises(ValueError, match="launcher not invoked requires zero compiler invocations"):
+        benchmark.validate_record(row, benchmark.REGISTRY, None)
+    row["verification_attempts"] = 0
+    if status in {"ERROR", "INTERRUPTED", "TERMINAL_BLOCKED"}:
+        assert benchmark.validate_record(row, benchmark.REGISTRY, None)["verification_attempts"] == 0
+    else:
+        with pytest.raises(ValueError):
+            benchmark.validate_record(row, benchmark.REGISTRY, None)
+
+
+@pytest.mark.parametrize("origin", ["historical_external", "local_lean"])
+def test_files_checked_requires_accurate_axiom_issues(tmp_path, origin):
+    manifest, row = _reference_receipt()
+    contract = manifest["contract"]
+    candidate = b"theorem present : True := True.intro\n"
+    ambiguous, bad, missing = contract["roots"]
+    log = (f"'{ambiguous}' does not depend on any axioms\n"
+           f"'{ambiguous}' depends on axioms: [propext]\n"
+           f"'{bad}' depends on axioms: [sorryAx]\n"
+           "'hiddenHelper' does not depend on any axioms\n"
+           "'hiddenHelper' depends on axioms: [propext]\n"
+           "Proof.lean:1:1: error: failed\n")
+    expected = {ambiguous: "ambiguous", bad: "unapproved", missing: "missing", "hiddenHelper": "ambiguous"}
+    if origin == "local_lean":
+        expected.update({name: "missing" for name in contract["certificates"]})
+    row.update(origin=origin, status="COMPILE_FAILED", mathematical_target_passed=False,
+               exit_code=1, verified_parts=[], axioms={bad: ["sorryAx"]},
+               **benchmark.source_counts(candidate), **benchmark.diagnostic_counts(log),
+               candidate_sha256=benchmark.digest(candidate), log_sha256=benchmark.digest(log.encode()),
+               evidence_files={"candidate": "candidate.lean", "log": "lean.log"})
+    (tmp_path / "candidate.lean").write_bytes(candidate)
+    (tmp_path / "lean.log").write_bytes(log.encode())
+    checked = benchmark.validate_record(row, benchmark.REGISTRY, tmp_path)
+    assert checked["evidence_level"] == "files_checked"
+    assert checked["axiom_report_issues"] == expected
+    assert not checked["mathematical_success_certified"]
+    assert benchmark.validate_record(dict(row, axiom_report_issues=expected), benchmark.REGISTRY,
+                                     tmp_path)["axiom_report_issues"] == expected
+    for issues in ({}, {**expected, bad: "missing"}, {k: v for k, v in expected.items() if k != "hiddenHelper"}):
+        with pytest.raises(ValueError, match="differs from the axiom report issues"):
+            benchmark.validate_record(dict(row, axiom_report_issues=issues), benchmark.REGISTRY, tmp_path)
+
+
+@pytest.mark.parametrize("candidate_error", [False, True])
+def test_missing_root_with_appended_audit_error(monkeypatch, candidate_error):
+    captured = []
+
+    def compiler(command, *, output, on_invoke, **_):
+        on_invoke(command)
+        path = Path(command[-1])
+        lines = path.read_text(encoding="utf-8").splitlines()
+        positions = {line: i for i, line in enumerate(lines, 1)}
+        logs = [f"{path}:{positions['#check _root_.absent']}:1: error: Unknown identifier `absent`",
+                f"{path}:{positions['#print axioms _root_.absent']}:1: error: Unknown constant `absent`",
+                "'present' does not depend on any axioms", "'cert' does not depend on any axioms"]
+        if candidate_error:
+            logs.append(f"{path}:{positions['theorem present : True := True.intro']}:1: error: unsolved goals")
+        captured.append("\n".join(logs) + "\n")
+        output.write(captured[0].encode())
+        return 1, None
+
+    monkeypatch.setattr(verifier_module, "run_compiler", compiler)
+    verifier = Verifier(backend="lean", l1_sandbox="none", unsafe_host_l1=True)
+    result = verifier.verify_module("theorem present : True := True.intro\n", declarations=["present", "absent"],
+                                    allowed_imports=[], trusted_suffix="theorem cert : True := True.intro\n",
+                                    certificates=["cert"])
+    assert result["status"] == ("COMPILE_FAILED" if candidate_error else "ROOT_MISSING")
+    assert result["diagnostic"] == captured[0]
+    assert result["axioms"] == {"present": [], "cert": []}
+    assert result["axiom_report_issues"] == {"absent": "missing"}
+    assert set(result["audit_command_lines"]) == {"present", "absent", "cert"}
+    assert f":{result['audit_command_lines']['absent']}:1: error: Unknown constant" in result["diagnostic"]

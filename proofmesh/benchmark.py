@@ -378,8 +378,12 @@ def validate_record(row, registry, evidence_dir):
     if "launcher_invoked" in row:
         require(row["launcher_invoked"] is None or type(row["launcher_invoked"]) is bool,
                 "invalid launcher invocation state")
-        require(not (row["launcher_invoked"] is False and row.get("compiler_invoked") is True),
-                "compiler invocation requires a launcher")
+        if row["launcher_invoked"] is False:
+            require("compiler_invoked" not in row or row["compiler_invoked"] is False,
+                    "compiler invocation requires a launcher")
+            require(type(row.get("verification_attempts")) is int and row["verification_attempts"] == 0,
+                    "launcher not invoked requires zero compiler invocations")
+            require(not passed, "STRICT_PASS requires a launcher invocation")
     compiled = status in {"COMPILE_FAILED", "AUDIT_FAILED", "TIMEOUT", "RESOURCE_LIMIT",
                           "ROOT_MISSING", "CONTRACT_MISMATCH", "SEMANTIC_REVIEW_REQUIRED"}
     if no_compile:
@@ -408,7 +412,8 @@ def validate_record(row, registry, evidence_dir):
             require(type(budget) is int and budget >= 1, "benchmark budget attempts must be positive")
         if (origin == "historical_external" or passed or attempts is not None) and not unknown:
             require(type(budget) is int and budget >= 1, "benchmark budget attempts must be positive")
-            min_attempts = 0 if no_compile or row.get("compiler_invoked") is False else 1
+            min_attempts = 0 if (no_compile or row.get("compiler_invoked") is False
+                                 or row.get("launcher_invoked") is False) else 1
             require(type(attempts) is int and min_attempts <= attempts <= budget,
                     "verification attempts outside budget")
         if "sequence" in row and row["sequence"] is not None:
@@ -423,6 +428,10 @@ def validate_record(row, registry, evidence_dir):
     require(isinstance(axioms, dict) and all(matches(DECLARATION_NAME, name) and isinstance(uses, list)
             and all(matches(DECLARATION_NAME, axiom) for axiom in uses) for name, uses in axioms.items()),
             "invalid axiom observations")
+    issues = row.get("axiom_report_issues", {})
+    require(isinstance(issues, dict) and all(matches(DECLARATION_NAME, name)
+            and issue in ("missing", "ambiguous", "unapproved") for name, issue in issues.items()),
+            "invalid axiom report issues")
     parts = row.get("verified_parts", [])
     require(isinstance(parts, list) and all(matches(DECLARATION_NAME, name) for name in parts),
             "invalid verified parts")
@@ -468,13 +477,25 @@ def validate_record(row, registry, evidence_dir):
         require(all(row.get(key) == value for key, value in diagnostic_counts(text).items()),
                 "diagnostic counts differ from evidence")
         _, manifest, _ = load(registry, row["benchmark_id"])
-        targets = sorted(set(manifest["contract"]["roots"]) | set(axioms.keys()))
+        contract = manifest["contract"]
+        # Include reports not mentioned in the receipt, including ambiguous
+        # reports that cannot appear in its successful observations map.
+        targets = set(axioms) | set(issues) | Verifier._reported_axiom_names(text)
+        if not no_compile and row.get("launcher_invoked") is not False:
+            targets.update(contract["roots"])
+            if origin == "local_lean":
+                targets.update(contract["certificates"])
+                if row["candidate_sha256"] == manifest["reference"]["sha256"]:
+                    targets.update(contract["reference_audits"])
         observed = {}
         Verifier._module_result(text, row.get("exit_code") if type(row.get("exit_code")) is int else 0,
-                                None, targets, observed)
+                                None, sorted(targets), observed)
         require(observed["axioms"] == {k: sorted(set(v)) for k, v in axioms.items()}
                 and (not passed or observed["status"] == "VERIFIED"),
                 "record differs from the axiom evidence")
+        require("axiom_report_issues" not in row or issues == observed["axiom_report_issues"],
+                "record differs from the axiom report issues in the log")
+        clean["axiom_report_issues"] = observed["axiom_report_issues"]
         clean["evidence_level"] = "files_checked"
     return clean
 

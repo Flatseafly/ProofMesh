@@ -664,10 +664,16 @@ class Verifier(VerificationChecks):
             )
         if not reviewed_source and observed["status"] == "COMPILE_FAILED":
             failures = self._candidate_errors(observed["diagnostic"], observed["requested_command"][-1])
-            if failures and all(root_start <= line <= contract_last for line, _ in failures):
-                if any(line < contract_start for line, _ in failures):
-                    observed["status"] = "ROOT_MISSING"
-                elif any(re.search(r"(?i)type mismatch", message) for _, message in failures):
+            audit_lines = set(observed["audit_command_lines"].values())
+            root_error = any(root_start <= line < contract_start for line, _ in failures)
+            # A missing root causes both its #check and the later #print axioms
+            # to fail. Ignore only the exact evaluator-added audit lines for
+            # this classification, never candidate/dependency diagnostics.
+            if root_error and all(root_start <= line <= contract_last or line in audit_lines
+                                  for line, _ in failures):
+                observed["status"] = "ROOT_MISSING"
+            elif failures and all(contract_start <= line <= contract_last for line, _ in failures):
+                if any(re.search(r"(?i)type mismatch", message) for _, message in failures):
                     observed.update(status="CONTRACT_MISMATCH", semantic_review="REQUIRED_FOR_ALTERNATE_ENCODING")
                 else:
                     observed["status"] = "SEMANTIC_REVIEW_REQUIRED"
@@ -682,9 +688,13 @@ class Verifier(VerificationChecks):
             home_dir.mkdir()
             if audit_target:
                 source += f"\n#print axioms {audit_target}\n"
+            audit_command_lines = {}
             for name in audit_targets:
                 if name not in embedded_audit:
+                    audit_command_lines[name] = source.count("\n") + 2
                     source += f"\n#print axioms _root_.{name}\n"
+            if observed is not None:
+                observed["audit_command_lines"] = audit_command_lines
             path.write_bytes(source.encode("utf-8"))
             use_local_wait4 = not l2
             outer_timeout = self.l2_timeout if l2 else self.l1_timeout
@@ -857,6 +867,13 @@ class Verifier(VerificationChecks):
         if truncated:
             raw = raw[:limit]
         return raw.decode("utf-8", errors="replace"), truncated
+
+    @staticmethod
+    def _reported_axiom_names(diagnostic):
+        normalized = diagnostic.replace("\r\n", "\n").replace("\r", "\n")
+        return set(re.findall(
+            rf"^'({DECLARATION_NAME})' (?:does not depend on any axioms|depends on axioms:\s*\[[^\]]*\])$",
+            normalized, re.M))
 
     @staticmethod
     def _module_result(diagnostic, code, peak, targets, observed, *, timed_out=False, truncated=False):
