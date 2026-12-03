@@ -114,6 +114,11 @@ def load(root, benchmark_id):
     return folder, manifest, digest(raw)
 
 
+def resolve_lean_bin(lean_bin):
+    selected = lean_bin or os.getenv("PROOFMESH_LEAN_BIN")
+    return str(Path(selected).expanduser().resolve()) if selected else None
+
+
 def probe(project, lean_bin, expected):
     """Check the physical compiler, manifest and actual Mathlib checkout used by Lake."""
     env = build_lean_env(lean_bin, include_git=True)
@@ -257,20 +262,20 @@ def evaluate(args, folder, manifest, manifest_hash):
     contract = manifest["contract"]
     ledger = args.run_dir / manifest["benchmark_id"]
     memory_limit = os.getenv("PROOFMESH_L1_MEMORY_LIMIT", "8g")
-    selected_lean_bin = args.lean_bin or os.getenv("PROOFMESH_LEAN_BIN")
+    selected_lean_bin = resolve_lean_bin(args.lean_bin)
     binding = dict(policy_version=POLICY_VERSION, manifest_sha256=manifest_hash, budget=budget,
                    experiment=config, input=inputs,
                    action=args.action, contract_sha256=contract["checks"]["sha256"],
                    sandbox="none" if args.trusted_host else "bwrap", sandbox_memory=memory_limit,
                    project=str(args.project.resolve()),
-                   lean_bin=str(Path(selected_lean_bin).resolve()) if selected_lean_bin else None)
+                   lean_bin=selected_lean_bin)
     run_id = bind_run(ledger, binding)
     run = dict(schema_version=1, origin="local_lean", benchmark_id=manifest["benchmark_id"],
                run_id=run_id, manifest_sha256=manifest_hash, candidate_sha256=sha,
                **source_counts(data), experiment=config, budget=budget, input=inputs,
                verified_parts=[], mathematical_target_passed=False)
     try:
-        pins = probe(args.project, selected_lean_bin, manifest["toolchain"])
+        pins = probe(args.project.resolve(), selected_lean_bin, manifest["toolchain"])
         verifier = Verifier(backend="lean", project_dir=args.project.resolve(), lean_bin=selected_lean_bin,
                             l1_timeout=budget["timeout_seconds"], require_l1_sandbox=True,
                             l1_sandbox="none" if args.trusted_host else "bwrap",
@@ -374,6 +379,8 @@ def validate_record(row, registry, evidence_dir):
             "verified parts require approved axiom reports")
     if passed:
         require(origin in REAL_ORIGINS, "only real verifier records may claim STRICT_PASS")
+        require("compiler_invoked" not in row or row["compiler_invoked"] is True,
+                "STRICT_PASS requires compiler_invoked=true when provided")
         require(type(row.get("exit_code")) is int and row["exit_code"] == 0
                 and type(row.get("errors")) is int and row["errors"] == 0,
                 "STRICT_PASS requires successful compilation and zero errors")
@@ -517,7 +524,7 @@ def dispatch(args):
         write_json(args.destination / "task.json", dict(**{field: manifest[field] for field in fields}, input=inputs))
         return dict(status="OK", destination=str(args.destination), input=inputs)
     if args.action == "environment":
-        return dict(status="OK", **probe(args.project, args.lean_bin, manifest["toolchain"]))
+        return dict(status="OK", **probe(args.project.resolve(), resolve_lean_bin(args.lean_bin), manifest["toolchain"]))
     if args.action == "run-status":
         ledger = args.run_dir / args.benchmark_id
         info = read_json(ledger / "run.json")

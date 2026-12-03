@@ -1,4 +1,4 @@
-"""Targeted regressions for the four blocking comments on PR #47."""
+"""Targeted regressions for the review comments on PR #47."""
 
 import os
 import subprocess
@@ -96,7 +96,7 @@ def test_multiline_comment_does_not_swallow_wrapper(monkeypatch, prefix):
 
 def test_non_wait4_timeout_kills_child_and_finishes_diagnostics(tmp_path):
     marker = tmp_path / "child-survived"
-    child = "import sys, time; print('child-ready', flush=True); time.sleep(8); open(sys.argv[1], 'w').close()"
+    child = "import sys, time; print('child-ready', time.monotonic(), flush=True); time.sleep(8); open(sys.argv[1], 'w').close()"
     parent = ("import subprocess, sys, time; "
               "subprocess.Popen([sys.executable, '-S', '-c', sys.argv[1], sys.argv[2]]); "
               "print('parent-ready', flush=True); time.sleep(12)")
@@ -110,8 +110,9 @@ def test_non_wait4_timeout_kills_child_and_finishes_diagnostics(tmp_path):
         log = output.read()
     assert time.monotonic() - start < 8, "timeout waited for an inherited stdout handle"
     assert b"parent-ready" in log and b"child-ready" in log
-    # If the child survived, it will create this file after eight seconds.
-    time.sleep(max(0, 8.5 - (time.monotonic() - start)))
+    # Measure from the child's own readiness, not the parent's startup.
+    child_ready = float(log.split(b"child-ready ", 1)[1].splitlines()[0])
+    time.sleep(max(0, child_ready + 8.5 - time.monotonic()))
     assert not marker.exists()
 
 
@@ -128,3 +129,74 @@ def test_bounded_compiler_output_is_drained(local, tmp_path):
     assert code == 0 and truncated
     if local and hasattr(os, "wait4"):
         assert peak is not None
+
+
+def test_historical_strict_pass_requires_true_if_invocation_is_explicit():
+    _, row = _reference_receipt()
+    row["origin"] = "historical_external"
+    for flag in (False, None, 0, 1, "true"):
+        with pytest.raises(ValueError, match="STRICT_PASS requires compiler_invoked=true"):
+            benchmark.validate_record(dict(row, compiler_invoked=flag), benchmark.REGISTRY, None)
+    assert benchmark.validate_record(row, benchmark.REGISTRY, None)["status"] == "STRICT_PASS"
+    del row["compiler_invoked"]
+    assert benchmark.validate_record(row, benchmark.REGISTRY, None)["status"] == "STRICT_PASS"
+
+
+@pytest.mark.parametrize("use_env", [False, True])
+def test_relative_toolchain_is_resolved_for_probe_and_verifier(tmp_path, monkeypatch, use_env):
+    monkeypatch.chdir(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    bin_dir = tmp_path / "toolchain" / "bin"
+    bin_dir.mkdir(parents=True)
+    options = [] if use_env else ["--lean-bin", "./toolchain/bin"]
+    if use_env:
+        monkeypatch.setenv("PROOFMESH_LEAN_BIN", "./toolchain/bin")
+    else:
+        monkeypatch.delenv("PROOFMESH_LEAN_BIN", raising=False)
+    probes, verifiers = [], []
+
+    def probe(project_arg, bin_arg, expected):
+        probes.append((project_arg, bin_arg))
+        assert project_arg == project and Path(bin_arg) == bin_dir
+        return {}
+
+    class FakeVerifier:
+        active_sandbox = "none"
+
+        def __init__(self, **kwargs):
+            verifiers.append(kwargs)
+            assert kwargs["project_dir"] == project and Path(kwargs["lean_bin"]) == bin_dir
+
+        def verify_module(self, *_, **__):
+            return dict(status="GUARD_REJECTED", errors=[], diagnostic="", axioms={}, compiler_invoked=False)
+
+    monkeypatch.setattr(benchmark, "probe", probe)
+    monkeypatch.setattr(benchmark, "Verifier", FakeVerifier)
+    assert benchmark.main(["environment", "LONG-B", "--project", "./project", *options]) == 0
+    candidate = tmp_path / "candidate.lean"
+    candidate.write_bytes(b"theorem root : True := True.intro\n")
+    assert benchmark.main(["run", "LONG-B", str(candidate), "--sha256", benchmark.digest(candidate.read_bytes()),
+                           "--project", "./project", "--run-dir", "./run", "--trusted-host", *options]) == 1
+    assert len(probes) == 2 and len(verifiers) == 1
+    receipt = benchmark.read_json(tmp_path / "run" / "LONG-B" / "1" / "result.json")
+    assert receipt["status"] == "GUARD_REJECTED" and receipt["verification_attempts"] == 0
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_compiler_io_error_preserves_invocation(monkeypatch, started):
+    def compiler(command, *, on_invoke, output, **_):
+        if started:
+            on_invoke(command)
+            output.write(b"partial diagnostic\n")
+        raise OSError("simulated output failure" if started else "simulated spawn failure")
+
+    monkeypatch.setattr(verifier_module, "run_compiler", compiler)
+    verifier = Verifier(backend="lean", l1_sandbox="none", unsafe_host_l1=True)
+    result = verifier.verify_module("theorem root : True := True.intro", declarations=["root"], allowed_imports=[])
+    assert result["status"] == ("ERROR" if started else "ENV_BLOCKED")
+    assert result["compiler_invoked"] is started
+    assert ("command" in result) is started
+    assert result["exit_code"] is None
+    assert not result["compiler_checked"]
+    assert result["diagnostic"] == ("partial diagnostic\n" if started else "")

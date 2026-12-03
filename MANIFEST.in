@@ -1,0 +1,3 @@
+include proofmesh/benchmark_data/*/benchmark.json
+include proofmesh/benchmark_data/*/task.md
+include proofmesh/benchmark_data/*/contract.lean

@@ -640,16 +640,21 @@ class Verifier(VerificationChecks):
                 code, peak = run_compiler(cmd, output=output, cwd=self.project_dir,
                                           timeout=outer_timeout, local=use_local_wait4,
                                           lean_bin=self.lean_bin, temp_home=home_dir,
-                                          **({"include_git": True, "on_invoke": lambda argv: observed.update(command=argv),
+                                          **({"include_git": True, "on_invoke": lambda argv: observed.update(command=argv, compiler_invoked=True),
                                               "max_output_bytes": MAX_BENCHMARK_LOG_BYTES,
                                               "on_truncate": _mark_truncated}
                                              if observed is not None else {}))
             except OSError as exc:
                 if observed is None:
                     raise
-                diagnostic, _ = self._read_bounded_output(output)
-                observed.update(status="ENV_BLOCKED", compiler_invoked=False, exit_code=None,
-                                diagnostic=diagnostic, axioms={}, axiom_report_issues={})
+                try:
+                    diagnostic, truncated = self._read_bounded_output(output)
+                except OSError:
+                    diagnostic, truncated = "", True
+                observed.update(status="ERROR" if observed["compiler_invoked"] else "ENV_BLOCKED",
+                                exit_code=None, diagnostic=diagnostic, axioms={}, axiom_report_issues={})
+                if stream_truncated or truncated:
+                    observed["diagnostic_truncated"] = True
                 return [str(exc)], False, None
             except subprocess.TimeoutExpired as exc:
                 if observed is None:
