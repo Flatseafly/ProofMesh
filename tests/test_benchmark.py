@@ -308,20 +308,22 @@ def test_candidate_and_reference_compile_bytes(monkeypatch, reference):
         seen.append(actual)
         on_invoke(command)
         output.write(b"'root' does not depend on any axioms\n")
-        if not reference:
-            output.write(b"'ProofMeshBenchmarkContract.cert' does not depend on any axioms\n")
+        output.write(b"'ProofMeshBenchmarkContract.cert' does not depend on any axioms\n")
         return 0, None
 
     monkeypatch.setattr("proofmesh.verifier.run_compiler", compiler)
     verifier = Verifier(backend="lean", l1_sandbox="none", unsafe_host_l1=True)
     result = verifier.verify_module(source, declarations=["root"], allowed_imports=[],
                                     trusted_suffix=contract, reviewed_source=reference,
-                                    certificates=() if reference else ("ProofMeshBenchmarkContract.cert",))
+                                    certificates=("ProofMeshBenchmarkContract.cert",))
     assert result["status"] == "VERIFIED" and result["compiler_invoked"] is True
     assert result["compiled_source_sha256"] == benchmark.digest(seen[0])
     assert result["command"] and result["resources"]["max_heartbeats"] == 400000
     if reference:
-        assert seen == [source.encode()]
+        assert seen[0].startswith(source.encode())
+        assert contract.encode() in seen[0]
+        assert b"#print axioms _root_.ProofMeshBenchmarkContract.cert" in seen[0]
+        assert b"#print axioms _root_.root" not in seen[0]
     else:
         assert b"end ProofMeshBenchmarkCandidate\n#check _root_.root" in seen[0]
         assert b"#print axioms _root_.ProofMeshBenchmarkContract.cert" in seen[0]

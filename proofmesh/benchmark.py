@@ -23,7 +23,7 @@ DIGEST = re.compile(r"[a-f0-9]{64}")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 DIAGNOSTIC = re.compile(r"^.*?\.lean:\d+:\d+: (error|warning)(?=[:(])", re.M)
 INPUT_PROFILES = ("public_regression", "original_input")
-POLICY_VERSION = 1
+POLICY_VERSION = 2
 REAL_ORIGINS = {"historical_external", "local_lean"}
 RECORD_STATUSES = {"STRICT_PASS", "COMPILE_FAILED", "TERMINAL_BLOCKED", "GUARD_REJECTED",
                    "AUDIT_FAILED", "ENV_BLOCKED", "NOT_RUN", "TIMEOUT", "RESOURCE_LIMIT",
@@ -272,6 +272,7 @@ def evaluate(args, folder, manifest, manifest_hash):
     run_id = bind_run(ledger, binding)
     run = dict(schema_version=1, origin="local_lean", benchmark_id=manifest["benchmark_id"],
                run_id=run_id, manifest_sha256=manifest_hash, candidate_sha256=sha,
+               contract_sha256=contract["checks"]["sha256"],
                **source_counts(data), experiment=config, budget=budget, input=inputs,
                verified_parts=[], mathematical_target_passed=False)
     try:
@@ -282,7 +283,7 @@ def evaluate(args, folder, manifest, manifest_hash):
                             l1_memory_limit=memory_limit, unsafe_host_l1=args.trusted_host, allow_unsafe_host_env=False)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         result = dict(**run, status="ENV_BLOCKED", reason=str(exc), verification_attempts=0,
-                      compiler_invoked=False, sequence=None, run_state=run_state(ledger, budget["attempts"]))
+                      compiler_invoked=False, launcher_invoked=False, sequence=None, run_state=run_state(ledger, budget["attempts"]))
         publish_json(ledger / f"preflight-{uuid.uuid4().hex}.json", result)
         return result
     suffix = asset(folder, contract["checks"]).decode("utf-8")
@@ -291,13 +292,14 @@ def evaluate(args, folder, manifest, manifest_hash):
     try:
         outcome = verifier.verify_module(
             source, declarations=contract["reference_audits" if reviewed else "roots"],
-            certificates=() if reviewed else contract["certificates"],
+            certificates=contract["certificates"],
             allowed_imports=manifest["allowed_imports"], reviewed_source=reviewed,
             trusted_suffix=suffix, max_heartbeats=budget["max_heartbeats"],
         )
     except (Exception, KeyboardInterrupt) as exc:
         status = "INTERRUPTED" if isinstance(exc, KeyboardInterrupt) else "ERROR"
-        result = dict(**run, sequence=number, status=status, compiler_invoked=None, reason=str(exc))
+        result = dict(**run, sequence=number, status=status, compiler_invoked=None, launcher_invoked=None,
+                      verification_attempts=None, reason=str(exc))
         publish_json(receipt / "result.json", result)
         return dict(**result, run_state=run_state(ledger, budget["attempts"]))
     raw_log = outcome.pop("diagnostic")
@@ -305,27 +307,34 @@ def evaluate(args, folder, manifest, manifest_hash):
     status = outcome.pop("status")
     counts = diagnostic_counts(raw_log)
     if status == "VERIFIED":
-        if outcome.get("exit_code") == 0 and counts["errors"] == 0:
+        audits = set(contract["reference_audits" if reviewed else "roots"]) | set(contract["certificates"])
+        reports = outcome.get("axioms", {})
+        if (outcome.get("exit_code") == 0 and counts["errors"] == 0
+                and outcome.get("compiler_invoked") is True and audits <= reports.keys()
+                and all(set(uses) <= STANDARD_AXIOMS for uses in reports.values())
+                and not outcome.get("axiom_report_issues") and not outcome.get("diagnostic_truncated")):
             status = "STRICT_PASS"
             run["mathematical_target_passed"] = True
             run["verified_parts"] = contract["roots"]
         else:
             status = "ERROR"
-            outcome["errors"].append("compiler status conflicts with its diagnostics")
+            outcome["errors"].append("compiler status conflicts with its invocation or audit evidence")
     messages = outcome.pop("errors")
-    invoked = outcome.pop("compiler_invoked", False)
+    invoked = outcome.pop("compiler_invoked", None)
     result = dict(**run, **outcome, **counts, verifier_messages=messages,
                   status=status, toolchain=pins, sequence=number,
                   mathematical_success_certified=status == "STRICT_PASS",
-                  compiler_invoked=invoked, verification_attempts=int(invoked), isolation=verifier.active_sandbox,
+                  compiler_invoked=invoked, verification_attempts=None if invoked is None else int(invoked),
+                  isolation=verifier.active_sandbox,
                   termination_reason=messages[0] if messages else None,
                   log_sha256=digest(raw_log.encode("utf-8")), log_file="lean.log")
     state = run_state(ledger, budget["attempts"])
     for submission in state["submissions"]:
         if submission["sequence"] == number:
             submission.update(status=status, compiler_invoked=invoked)
-    state["unknown_invocations"] -= 1
-    state["lean_invocations"] += int(invoked)
+    if invoked is not None:
+        state["unknown_invocations"] -= 1
+    state["lean_invocations"] += int(invoked is True)
     result["run_state"] = state
     publish_json(receipt / "result.json", result)
     return result
@@ -339,7 +348,18 @@ def validate_record(row, registry, evidence_dir):
     passed = row.get("mathematical_target_passed", False)
     require(type(passed) is bool and (status == "STRICT_PASS") == passed,
             "STRICT_PASS and mathematical_target_passed disagree")
-    no_compile = status in {"GUARD_REJECTED", "NOT_RUN"}
+    no_compile = status in {"GUARD_REJECTED", "NOT_RUN"} or (
+        status == "ENV_BLOCKED" and row.get("compiler_invoked") is False)
+    unknown = ("compiler_invoked" in row and row["compiler_invoked"] is None
+               and "verification_attempts" in row and row["verification_attempts"] is None
+               and (row.get("launcher_invoked") is True or (status in {"ERROR", "INTERRUPTED"}
+                    and row.get("launcher_invoked") is None))
+               and status in {"ERROR", "INTERRUPTED", "TIMEOUT", "RESOURCE_LIMIT"})
+    if "launcher_invoked" in row:
+        require(row["launcher_invoked"] is None or type(row["launcher_invoked"]) is bool,
+                "invalid launcher invocation state")
+        require(not (row["launcher_invoked"] is False and row.get("compiler_invoked") is True),
+                "compiler invocation requires a launcher")
     compiled = status in {"COMPILE_FAILED", "AUDIT_FAILED", "TIMEOUT", "RESOURCE_LIMIT",
                           "ROOT_MISSING", "CONTRACT_MISMATCH", "SEMANTIC_REVIEW_REQUIRED"}
     if no_compile:
@@ -347,11 +367,17 @@ def validate_record(row, registry, evidence_dir):
                 f"{status} requires zero compiler invocations")
         require("compiler_invoked" not in row or row["compiler_invoked"] is False,
                 f"{status} requires compiler_invoked=false when provided")
-    if compiled:
+    if compiled and not unknown:
         require(type(row.get("verification_attempts")) is int and row["verification_attempts"] > 0,
                 f"verification attempts outside budget: {status} requires positive compiler invocations")
         require("compiler_invoked" not in row or row["compiler_invoked"] is True,
                 f"{status} requires compiler_invoked=true when provided")
+    if not passed and "compiler_invoked" in row and not no_compile and not compiled:
+        flag = row["compiler_invoked"]
+        count = row.get("verification_attempts")
+        require((flag is True and type(count) is int and count > 0)
+                or (flag is False and type(count) is int and count == 0)
+                or unknown, "compiler invocation and attempts disagree")
     if origin in REAL_ORIGINS:
         if origin == "historical_external" or passed:
             require(all(matches(DIGEST, row[key]) for key in ("candidate_sha256", "log_sha256")),
@@ -360,12 +386,9 @@ def validate_record(row, registry, evidence_dir):
         budget = row.get("budget", {}).get("attempts") if isinstance(row.get("budget"), dict) else None
         if origin == "historical_external" or passed or "budget" in row:
             require(type(budget) is int and budget >= 1, "benchmark budget attempts must be positive")
-        if origin == "historical_external" or passed or attempts is not None:
+        if (origin == "historical_external" or passed or attempts is not None) and not unknown:
             require(type(budget) is int and budget >= 1, "benchmark budget attempts must be positive")
-            allow_zero = no_compile or (
-                origin == "local_lean" and status == "ENV_BLOCKED" and row.get("compiler_invoked") is False
-            )
-            min_attempts = 0 if allow_zero else 1
+            min_attempts = 0 if no_compile or row.get("compiler_invoked") is False else 1
             require(type(attempts) is int and min_attempts <= attempts <= budget,
                     "verification attempts outside budget")
         if "sequence" in row and row["sequence"] is not None:
@@ -404,10 +427,12 @@ def validate_record(row, registry, evidence_dir):
             actual = row.get("compiled_source_sha256")
             require(row.get("compiler_invoked") is True and matches(DIGEST, actual),
                     "local STRICT_PASS requires an observed compiler call and compiled-source hash")
-            if actual == row["candidate_sha256"] == manifest["reference"]["sha256"]:
+            require(set(contract["certificates"]) <= axioms.keys(), "missing trusted contract certificate audits")
+            require(row.get("contract_sha256") == contract["checks"]["sha256"],
+                    "local STRICT_PASS requires the current contract fingerprint")
+            require(actual != row["candidate_sha256"], "local STRICT_PASS must compile the appended contract")
+            if row["candidate_sha256"] == manifest["reference"]["sha256"]:
                 require(set(contract["reference_audits"]) <= axioms.keys(), "missing reference declaration audits")
-            else:
-                require(set(contract["certificates"]) <= axioms.keys(), "missing trusted contract certificate audits")
     # Assessor metadata supplied by record producers is never carried through as a trust claim.
     clean = {key: value for key, value in row.items() if key not in {"evidence_level", "mathematical_success_certified"}}
     clean.update(evidence_level="asserted" if origin not in REAL_ORIGINS else "internally_consistent",

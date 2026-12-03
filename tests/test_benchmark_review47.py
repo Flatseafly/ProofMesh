@@ -21,8 +21,9 @@ def _reference_receipt():
                           status="STRICT_PASS", mathematical_target_passed=True, exit_code=0,
                           errors=0, verification_attempts=1, compiler_invoked=True,
                           sequence=2, budget={"attempts": 3}, candidate_sha256=sha,
-                          compiled_source_sha256=sha, log_sha256="b" * 64,
-                          axioms={name: ["propext"] for name in contract["reference_audits"]},
+                          compiled_source_sha256="c" * 64, log_sha256="b" * 64,
+                          contract_sha256=contract["checks"]["sha256"],
+                          axioms={name: ["propext"] for name in contract["reference_audits"] + contract["certificates"]},
                           verified_parts=contract["roots"])
 
 
@@ -56,6 +57,14 @@ def test_pinned_reference_receipt_requires_every_audit():
         incomplete = dict(row, axioms={k: v for k, v in row["axioms"].items() if k != name})
         with pytest.raises(ValueError, match="missing reference declaration audits"):
             benchmark.validate_record(incomplete, benchmark.REGISTRY, None)
+    for name in contract["certificates"]:
+        incomplete = dict(row, axioms={k: v for k, v in row["axioms"].items() if k != name})
+        with pytest.raises(ValueError, match="missing trusted contract certificate audits"):
+            benchmark.validate_record(incomplete, benchmark.REGISTRY, None)
+    with pytest.raises(ValueError, match="current contract fingerprint"):
+        benchmark.validate_record(dict(row, contract_sha256="d" * 64), benchmark.REGISTRY, None)
+    with pytest.raises(ValueError, match="compile the appended contract"):
+        benchmark.validate_record(dict(row, compiled_source_sha256=row["candidate_sha256"]), benchmark.REGISTRY, None)
     # Ordinary candidates still need the trusted certificate audits instead.
     row.update(candidate_sha256="a" * 64, compiled_source_sha256="c" * 64,
                axioms={name: [] for name in contract["roots"] + contract["certificates"]})
@@ -94,22 +103,36 @@ def test_multiline_comment_does_not_swallow_wrapper(monkeypatch, prefix):
     assert "/- header\n /- nested -/\n-/ theorem root" in seen[0]
 
 
-def test_non_wait4_timeout_kills_child_and_finishes_diagnostics(tmp_path):
-    marker = tmp_path / "child-survived"
-    child = "import sys, time; print('child-ready', time.monotonic(), flush=True); time.sleep(8); open(sys.argv[1], 'w').close()"
-    parent = ("import subprocess, sys, time; "
-              "subprocess.Popen([sys.executable, '-S', '-c', sys.argv[1], sys.argv[2]]); "
-              "print('parent-ready', flush=True); time.sleep(12)")
+@pytest.mark.parametrize("parent_exits", [False, True])
+def test_non_wait4_timeout_kills_child_and_finishes_diagnostics(tmp_path, parent_exits):
+    marker, ready = tmp_path / "child-survived", tmp_path / "child-ready"
+    child = ("import sys, time; from pathlib import Path; "
+             "print('child-ready', time.monotonic(), flush=True); "
+             "Path(sys.argv[2]).touch(); time.sleep(8); Path(sys.argv[1]).touch()")
+    parent = ("import subprocess, sys, time; from pathlib import Path; "
+              "subprocess.Popen([sys.executable, '-S', '-c', sys.argv[1], sys.argv[2], sys.argv[3]]); "
+              "print('parent-ready', flush=True); "
+              "exec('while not Path(sys.argv[3]).exists(): time.sleep(0.02)'); "
+              "print('parent-exiting' if sys.argv[4] == '1' else 'parent-waiting', flush=True); "
+              "time.sleep(0 if sys.argv[4] == '1' else 12)")
+
+    def wait_until_ready(_):
+        deadline = time.monotonic() + 15
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists(), "child did not start"
+
     with (tmp_path / "output.log").open("wb+") as output:
         with pytest.raises(subprocess.TimeoutExpired):
-            verifier_module.run_compiler([sys.executable, "-S", "-c", parent, child, str(marker)],
-                                         output=output, cwd=tmp_path, timeout=4, local=False,
-                                         max_output_bytes=4096)
+            verifier_module.run_compiler([sys.executable, "-S", "-c", parent, child, str(marker), str(ready),
+                                          str(int(parent_exits))],
+                                         output=output, cwd=tmp_path, timeout=2, local=False,
+                                         max_output_bytes=4096, on_invoke=wait_until_ready)
         timed_out_at = time.monotonic()
         output.seek(0)
         log = output.read()
     assert b"parent-ready" in log and b"child-ready" in log
-    # Measure from the child's own readiness, not the parent's startup.
+    assert (b"parent-exiting" if parent_exits else b"parent-waiting") in log
     child_ready = float(log.split(b"child-ready ", 1)[1].splitlines()[0])
     assert timed_out_at < child_ready + 8, "timeout waited for an inherited stdout handle"
     time.sleep(max(0, child_ready + 8.5 - time.monotonic()))
@@ -195,7 +218,8 @@ def test_compiler_io_error_preserves_invocation(monkeypatch, started):
     verifier = Verifier(backend="lean", l1_sandbox="none", unsafe_host_l1=True)
     result = verifier.verify_module("theorem root : True := True.intro", declarations=["root"], allowed_imports=[])
     assert result["status"] == ("ERROR" if started else "ENV_BLOCKED")
-    assert result["compiler_invoked"] is started
+    assert result["launcher_invoked"] is started
+    assert result["compiler_invoked"] is (None if started else False)
     assert ("command" in result) is started
     assert result["exit_code"] is None
     assert not result["compiler_checked"]
@@ -248,3 +272,83 @@ def test_io_error_retains_partial_axiom_reports(monkeypatch):
     assert result["errors"][0] == "pipe read failed"
     assert result["axioms"] == {"good": ["propext"], "bad": ["sorryAx"]}
     assert result["axiom_report_issues"] == {"bad": "unapproved", "ambiguous": "ambiguous", "missing": "missing"}
+
+
+@pytest.mark.parametrize("origin", ["historical_external", "local_lean"])
+def test_environment_blocked_zero_invocations(origin):
+    _, row = _reference_receipt()
+    row.update(origin=origin, status="ENV_BLOCKED", mathematical_target_passed=False,
+               compiler_invoked=False, launcher_invoked=False, verification_attempts=0,
+               exit_code=None, axioms={}, verified_parts=[])
+    assert benchmark.validate_record(row, benchmark.REGISTRY, None)["verification_attempts"] == 0
+    with pytest.raises(ValueError, match="zero compiler invocations"):
+        benchmark.validate_record(dict(row, verification_attempts=1), benchmark.REGISTRY, None)
+
+
+@pytest.mark.parametrize("code, log, expected, invoked", [
+    (1, b"lake: package unavailable\n", "ERROR", None),
+    (124, b"lake: downloading\n", "TIMEOUT", None),
+    (137, b"", "RESOURCE_LIMIT", None),
+    (1, b"Proof.lean:2:1: error: invalid import\n", "COMPILE_FAILED", True),
+    (0, b"'root' does not depend on any axioms\n", "VERIFIED", True),
+    (0, b"lake finished\n", "ERROR", None),
+])
+def test_launcher_does_not_prove_lean_invocation(monkeypatch, code, log, expected, invoked):
+    def compiler(command, *, on_invoke, output, **_):
+        on_invoke(command)
+        output.write(log)
+        return code, None
+
+    monkeypatch.setattr(verifier_module, "run_compiler", compiler)
+    verifier = Verifier(backend="lean", l1_sandbox="none", unsafe_host_l1=True)
+    result = verifier.verify_module("theorem root : True := True.intro", declarations=["root"], allowed_imports=[])
+    assert result["launcher_invoked"] is True and result["compiler_invoked"] is invoked
+    assert result["status"] == expected
+    assert bool(result.get("compiler_invocation_evidence")) is bool(invoked)
+
+
+@pytest.mark.parametrize("status", ["ERROR", "TIMEOUT", "RESOURCE_LIMIT"])
+def test_unknown_invocations_roundtrip(status):
+    _, row = _reference_receipt()
+    row.update(status=status, mathematical_target_passed=False, exit_code=1,
+               launcher_invoked=True, compiler_invoked=None, verification_attempts=None,
+               verified_parts=[], axioms={})
+    assert benchmark.validate_record(row, benchmark.REGISTRY, None)["verification_attempts"] is None
+    with pytest.raises(ValueError):
+        benchmark.validate_record(dict(row, verification_attempts=1), benchmark.REGISTRY, None)
+
+
+@pytest.mark.parametrize("missing_cert", [False, True])
+def test_reference_runner_requires_current_contract(tmp_path, monkeypatch, missing_cert):
+    folder, manifest, manifest_hash = benchmark.load(benchmark.REGISTRY, "LONG-B")
+    source = b"theorem root : True := True.intro\n"
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    manifest["reference"]["sha256"] = benchmark.digest(source)
+    (assets / manifest["reference"]["file"]).write_bytes(source)
+    contract = manifest["contract"]
+    expected = contract["reference_audits"] + contract["certificates"]
+
+    class FakeVerifier:
+        active_sandbox = "none"
+
+        def __init__(self, **_):
+            pass
+
+        def verify_module(self, candidate, *, declarations, certificates, trusted_suffix, reviewed_source, **_):
+            assert candidate.encode() == source and reviewed_source
+            assert declarations == contract["reference_audits"] and certificates == contract["certificates"]
+            assert trusted_suffix == (folder / contract["checks"]["file"]).read_text(encoding="utf-8")
+            names = expected[:-1] if missing_cert else expected
+            return dict(status="VERIFIED", errors=[], diagnostic="", exit_code=0, compiler_invoked=True,
+                        launcher_invoked=True, axioms={name: [] for name in names}, compiled_source_sha256="c" * 64)
+
+    monkeypatch.setattr(benchmark, "probe", lambda *_: {})
+    monkeypatch.setattr(benchmark, "Verifier", FakeVerifier)
+    import argparse
+    args = argparse.Namespace(action="reference", assets=assets, config=None, input_profile="public_regression",
+                              run_dir=tmp_path / "run", project=tmp_path, lean_bin=None, trusted_host=True)
+    result = benchmark.evaluate(args, folder, manifest, manifest_hash)
+    assert result["status"] == ("ERROR" if missing_cert else "STRICT_PASS")
+    assert result["mathematical_success_certified"] is not missing_cert
+    assert result["contract_sha256"] == contract["checks"]["sha256"]
