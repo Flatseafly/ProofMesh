@@ -105,16 +105,16 @@ def test_multiline_comment_does_not_swallow_wrapper(monkeypatch, prefix):
 
 @pytest.mark.parametrize("parent_exits", [False, True])
 def test_non_wait4_timeout_kills_child_and_finishes_diagnostics(tmp_path, parent_exits):
-    marker, ready = tmp_path / "child-survived", tmp_path / "child-ready"
-    child = ("import sys, time; from pathlib import Path; "
-             "print('child-ready', time.monotonic(), flush=True); "
-             "Path(sys.argv[2]).touch(); time.sleep(8); Path(sys.argv[1]).touch()")
+    ready = tmp_path / "child.pid"
+    child = ("import os, sys, time; from pathlib import Path; "
+             "print('child-ready', flush=True); "
+             "Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)")
     parent = ("import subprocess, sys, time; from pathlib import Path; "
-              "subprocess.Popen([sys.executable, '-S', '-c', sys.argv[1], sys.argv[2], sys.argv[3]]); "
+              "subprocess.Popen([sys.executable, '-S', '-c', sys.argv[1], sys.argv[2]]); "
               "print('parent-ready', flush=True); "
-              "exec('while not Path(sys.argv[3]).exists(): time.sleep(0.02)'); "
-              "print('parent-exiting' if sys.argv[4] == '1' else 'parent-waiting', flush=True); "
-              "time.sleep(0 if sys.argv[4] == '1' else 12)")
+              "exec('while not Path(sys.argv[2]).exists(): time.sleep(0.02)'); "
+              "print('parent-exiting' if sys.argv[3] == '1' else 'parent-waiting', flush=True); "
+              "time.sleep(0 if sys.argv[3] == '1' else 60)")
 
     def wait_until_ready(_):
         deadline = time.monotonic() + 15
@@ -124,19 +124,15 @@ def test_non_wait4_timeout_kills_child_and_finishes_diagnostics(tmp_path, parent
 
     with (tmp_path / "output.log").open("wb+") as output:
         with pytest.raises(subprocess.TimeoutExpired):
-            verifier_module.run_compiler([sys.executable, "-S", "-c", parent, child, str(marker), str(ready),
+            verifier_module.run_compiler([sys.executable, "-S", "-c", parent, child, str(ready),
                                           str(int(parent_exits))],
                                          output=output, cwd=tmp_path, timeout=2, local=False,
                                          max_output_bytes=4096, on_invoke=wait_until_ready)
-        timed_out_at = time.monotonic()
         output.seek(0)
         log = output.read()
     assert b"parent-ready" in log and b"child-ready" in log
     assert (b"parent-exiting" if parent_exits else b"parent-waiting") in log
-    child_ready = float(log.split(b"child-ready ", 1)[1].splitlines()[0])
-    assert timed_out_at < child_ready + 8, "timeout waited for an inherited stdout handle"
-    time.sleep(max(0, child_ready + 8.5 - time.monotonic()))
-    assert not marker.exists()
+    _assert_child_stopped(int(ready.read_text()))
 
 
 @pytest.mark.parametrize("local", [False, True])
@@ -621,3 +617,115 @@ def test_missing_root_with_appended_audit_error(monkeypatch, candidate_error):
     assert result["axiom_report_issues"] == {"absent": "missing"}
     assert set(result["audit_command_lines"]) == {"present", "absent", "cert"}
     assert f":{result['audit_command_lines']['absent']}:1: error: Unknown constant" in result["diagnostic"]
+
+
+@pytest.mark.parametrize("origin", ["local_lean", "historical_external"])
+@pytest.mark.parametrize("issue", ["missing", "ambiguous", "unapproved"])
+def test_verified_parts_cannot_overlap_axiom_issues(origin, issue):
+    _, row = _reference_receipt()
+    first, second, *_ = row["verified_parts"]
+    row.update(origin=origin, status="COMPILE_FAILED", mathematical_target_passed=False,
+               exit_code=1, axiom_report_issues={first: issue})
+    with pytest.raises(ValueError, match="verified parts conflict"):
+        benchmark.validate_record(row, benchmark.REGISTRY, None)
+    row["verified_parts"] = [second]
+    accepted = benchmark.validate_record(row, benchmark.REGISTRY, None)
+    assert accepted["verified_parts"] == [second]
+    assert accepted["axiom_report_issues"] == {first: issue}
+
+
+@pytest.mark.parametrize("local", [True, False])
+@pytest.mark.parametrize("bounded", [True, False])
+def test_successful_launcher_cleans_up_child_with_redirected_output(tmp_path, local, bounded):
+    child = "import os, sys, time; from pathlib import Path; Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)"
+    ready = tmp_path / "child.pid"
+    parent = ("import subprocess, sys, time; from pathlib import Path; "
+              "subprocess.Popen([sys.executable, '-S', '-c', sys.argv[1], sys.argv[2]], "
+              "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+              "exec('while not Path(sys.argv[2]).exists(): time.sleep(0.02)'); "
+              "print('parent done', flush=True)")
+    with (tmp_path / "output.log").open("wb+") as output:
+        code, _ = verifier_module.run_compiler([sys.executable, "-S", "-c", parent, child, str(ready)],
+                                               output=output, cwd=tmp_path, timeout=15, local=local,
+                                               max_output_bytes=4096 if bounded else None)
+        output.seek(0)
+        assert b"parent done" in output.read()
+    assert code == 0
+    _assert_child_stopped(int(ready.read_text()))
+
+
+def _assert_child_stopped(pid):
+    """Check process termination, not a marker written on a schedule."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            assert ctypes.get_last_error() == 87, "cannot inspect child process"
+            return  # PID no longer exists
+        try:
+            assert kernel.WaitForSingleObject(handle, 5000) == 0, "compiler child still running"
+        finally:
+            kernel.CloseHandle(handle)
+    else:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            if sys.platform.startswith("linux"):
+                try:
+                    # An unreaped orphan zombie has terminated and uses no CPU.
+                    if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[-1].split()[0] == "Z":
+                        return
+                except FileNotFoundError:
+                    return
+            time.sleep(0.02)
+        pytest.fail("compiler child still running")
+
+
+@pytest.mark.parametrize("case", ["contract", "root"])
+def test_truncated_diagnostics_never_reclassify_compile_failure(monkeypatch, case):
+    def compiler(command, *, output, on_invoke, on_truncate, **_):
+        on_invoke(command)
+        path = Path(command[-1])
+        lines = path.read_text(encoding="utf-8").splitlines()
+        prefix = "theorem cert" if case == "contract" else "#check _root_.root"
+        line = next(i for i, text in enumerate(lines, 1) if text.startswith(prefix))
+        output.write(f"{path}:{line}:1: error: type mismatch\n".encode())
+        on_truncate()
+        return 1, None
+
+    monkeypatch.setattr(verifier_module, "run_compiler", compiler)
+    verifier = Verifier(backend="lean", l1_sandbox="none", unsafe_host_l1=True)
+    result = verifier.verify_module("theorem root : True := True.intro", declarations=["root"],
+                                    allowed_imports=[], trusted_suffix="theorem cert : True := True.intro\n",
+                                    certificates=["cert"])
+    assert result["status"] == "COMPILE_FAILED"
+    assert result["diagnostic_truncated"] is True
+    assert "semantic_review" not in result
+
+
+def test_exported_task_contains_exact_public_contract_signatures(tmp_path):
+    folder, manifest, _ = benchmark.load(benchmark.REGISTRY, "LONG-B")
+    dest = tmp_path / "export"
+    assert benchmark.main(["export", "LONG-B", str(dest)]) == 0
+    task = (dest / "task.md").read_text(encoding="utf-8")
+    assert benchmark.digest((dest / "task.md").read_bytes()) == manifest["task"]["sha256"]
+    assert "def p (m : ℕ) (R x : ℝ) : ℝ" in task
+    contract = (folder / "contract.lean").read_text(encoding="utf-8")
+    import re
+    for certificate, root in zip(manifest["contract"]["certificates"], manifest["contract"]["roots"]):
+        name = certificate.rsplit(".", 1)[-1]
+        signature = re.search(rf"(?ms)^theorem {name}\b.*?(?= :=\n  _root_\.ProofMeshBaseline\.)", contract)[0]
+        signature = signature.replace(f"theorem {name}", f"theorem {root.rsplit('.', 1)[-1]}")
+        signature = signature.replace("_root_.ProofMeshBaseline.p", "p")
+        assert signature in task

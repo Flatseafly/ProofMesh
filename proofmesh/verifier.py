@@ -417,6 +417,9 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
                     else:
                         process.poll()
                 if process.returncode is not None and reader is None:
+                    # The launcher can exit while descendants with closed or
+                    # redirected stdout still occupy its process group.
+                    _terminate_compiler_tree(process, job)
                     return process.returncode, peak
                 if time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(cmd, timeout)
@@ -662,7 +665,8 @@ class Verifier(VerificationChecks):
                 source, False, False, audit_targets=targets, observed=observed, max_heartbeats=max_heartbeats,
                 embedded_audit=declarations if reviewed_source else (),
             )
-        if not reviewed_source and observed["status"] == "COMPILE_FAILED":
+        if (not reviewed_source and observed["status"] == "COMPILE_FAILED"
+                and not observed.get("diagnostic_truncated")):
             failures = self._candidate_errors(observed["diagnostic"], observed["requested_command"][-1])
             audit_lines = set(observed["audit_command_lines"].values())
             root_error = any(root_start <= line < contract_start for line, _ in failures)

@@ -437,6 +437,7 @@ def validate_record(row, registry, evidence_dir):
             "invalid verified parts")
     require(all(name in axioms and set(axioms[name]) <= STANDARD_AXIOMS for name in parts),
             "verified parts require approved axiom reports")
+    require(set(parts).isdisjoint(issues), "verified parts conflict with axiom report issues")
     if passed:
         require(origin in REAL_ORIGINS, "only real verifier records may claim STRICT_PASS")
         require("compiler_invoked" not in row or row["compiler_invoked"] is True,
