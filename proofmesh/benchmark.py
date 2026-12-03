@@ -334,6 +334,11 @@ def validate_record(row, registry, evidence_dir):
     passed = row.get("mathematical_target_passed", False)
     require(type(passed) is bool and (status == "STRICT_PASS") == passed,
             "STRICT_PASS and mathematical_target_passed disagree")
+    if status == "GUARD_REJECTED":
+        require(type(row.get("verification_attempts")) is int and row["verification_attempts"] == 0,
+                "GUARD_REJECTED requires zero compiler invocations")
+        require("compiler_invoked" not in row or row["compiler_invoked"] is False,
+                "GUARD_REJECTED requires compiler_invoked=false when provided")
     if origin in REAL_ORIGINS:
         if origin == "historical_external" or passed:
             require(all(matches(DIGEST, row[key]) for key in ("candidate_sha256", "log_sha256")),
@@ -384,7 +389,9 @@ def validate_record(row, registry, evidence_dir):
             actual = row.get("compiled_source_sha256")
             require(row.get("compiler_invoked") is True and matches(DIGEST, actual),
                     "local STRICT_PASS requires an observed compiler call and compiled-source hash")
-            if actual != row["candidate_sha256"] or row["candidate_sha256"] != manifest["reference"]["sha256"]:
+            if actual == row["candidate_sha256"] == manifest["reference"]["sha256"]:
+                require(set(contract["reference_audits"]) <= axioms.keys(), "missing reference declaration audits")
+            else:
                 require(set(contract["certificates"]) <= axioms.keys(), "missing trusted contract certificate audits")
     # Assessor metadata supplied by record producers is never carried through as a trust claim.
     clean = {key: value for key, value in row.items() if key not in {"evidence_level", "mathematical_success_certified"}}

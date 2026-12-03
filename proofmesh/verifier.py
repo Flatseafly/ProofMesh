@@ -222,6 +222,66 @@ def run_toolkit_guards(source_path, *, module, rel_path, community_imports=(),
                           env=build_lean_env(), capture_output=True, text=True, timeout=120, check=True)
 
 
+def _terminate_compiler_tree(process):
+    """Terminate the local launcher and its descendants before collecting output."""
+    if os.name == "nt":
+        # Lake starts Lean as a child. Killing only lake.exe leaves that child alive.
+        taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
+        try:
+            result = subprocess.run([taskkill, "/PID", str(process.pid), "/T", "/F"],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    timeout=5, check=False)
+            if result.returncode:
+                logging.warning("taskkill failed for compiler process tree %s", process.pid)
+        except (OSError, subprocess.TimeoutExpired):
+            logging.warning("could not terminate compiler process tree %s with taskkill", process.pid)
+        if process.poll() is None:
+            process.kill()
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _available_pipe_reader(pipe):
+    """Return a nonblocking reader: None means no bytes yet, b'' means EOF.
+
+    Windows Python 3.11 cannot set anonymous pipes nonblocking. Peek first,
+    then read only the bytes available, without a competing reader thread.
+    """
+    fd = pipe.fileno()
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        peek = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
+        peek.argtypes = (wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                         ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+                         ctypes.POINTER(wintypes.DWORD))
+        peek.restype = wintypes.BOOL
+        handle = msvcrt.get_osfhandle(fd)
+
+        def read():
+            available = wintypes.DWORD()
+            if not peek(handle, None, 0, None, ctypes.byref(available), None):
+                error = ctypes.get_last_error()
+                if error in (109, 232, 233):  # broken/closing/disconnected pipe
+                    return b""
+                raise ctypes.WinError(error)
+            return os.read(fd, min(65536, available.value)) if available.value else None
+    else:
+        os.set_blocking(fd, False)
+
+        def read():
+            try:
+                return os.read(fd, 65536)
+            except BlockingIOError:
+                return None
+    return read
+
+
 def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=None, include_git=False,
                  on_invoke=None, max_output_bytes=None, on_truncate=None):
     env = build_lean_env(lean_bin, temp_home=temp_home, include_git=include_git)
@@ -235,56 +295,71 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
     options = dict(cwd=cwd, env=env, stdout=subprocess.PIPE if max_output_bytes is not None else output,
                    stderr=subprocess.STDOUT)
     use_wait4 = bool(local and hasattr(os, "wait4"))
-    if use_wait4:
+    if os.name != "nt":
         options["start_new_session"] = True
+    if max_output_bytes is not None:
+        options["bufsize"] = 0
 
-    def _drain(pipe):
-        written = 0
-        try:
-            while chunk := pipe.read(65536):
-                if written < max_output_bytes:
-                    keep = chunk[:max_output_bytes - written]
-                    output.write(keep)
-                    written += len(keep)
-                    if len(chunk) > len(keep) and on_truncate is not None:
-                        on_truncate()
-                elif on_truncate is not None:
-                    on_truncate()
-        finally:
-            pipe.close()
+    written = 0
+
+    def keep_chunk(chunk):
+        nonlocal written
+        keep = chunk[:max(0, max_output_bytes - written)]
+        output.write(keep)
+        written += len(keep)
+        if len(keep) < len(chunk) and on_truncate is not None:
+            on_truncate()
 
     with subprocess.Popen(cmd, **options) as process:
-        if on_invoke is not None:
-            on_invoke(cmd)
         reader = None
-        if max_output_bytes is not None:
-            reader = threading.Thread(target=_drain, args=(process.stdout,), daemon=True)
-            reader.start()
+        peak = None
         try:
-            if not use_wait4:
-                try:
-                    process.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-                    raise subprocess.TimeoutExpired(cmd, timeout)
-                return process.returncode, None
-
-            # wait4 attributes the high-water mark to this child, even during parallel runs.
+            if on_invoke is not None:
+                on_invoke(cmd)
             deadline = time.monotonic() + timeout
+            if max_output_bytes is not None:
+                reader = _available_pipe_reader(process.stdout)
             while True:
-                pid, status, usage = os.wait4(process.pid, os.WNOHANG)
-                if pid:
-                    process.returncode = os.waitstatus_to_exitcode(status)
-                    divisor = 1024 ** 2 if sys.platform == "darwin" else 1024
-                    return process.returncode, round(usage.ru_maxrss / divisor, 2)
+                # Poll the pipe and process together. An inherited stdout handle
+                # cannot block shutdown or race a subsequent diagnostic read.
+                chunk = reader() if reader is not None else None
+                if chunk == b"":
+                    reader = None
+                elif chunk:
+                    keep_chunk(chunk)
+                if process.returncode is None:
+                    if use_wait4:
+                        # Attribute peak RSS to this child, even during parallel runs.
+                        pid, status, usage = os.wait4(process.pid, os.WNOHANG)
+                        if pid:
+                            process.returncode = os.waitstatus_to_exitcode(status)
+                            divisor = 1024 ** 2 if sys.platform == "darwin" else 1024
+                            peak = round(usage.ru_maxrss / divisor, 2)
+                    else:
+                        process.poll()
+                if process.returncode is not None and reader is None:
+                    return process.returncode, peak
                 if time.monotonic() >= deadline:
-                    os.killpg(process.pid, signal.SIGKILL)
                     raise subprocess.TimeoutExpired(cmd, timeout)
-                time.sleep(0.02)
-        finally:
-            if reader is not None:
-                reader.join(timeout=2)
+                if not chunk:
+                    time.sleep(0.02)
+        except BaseException:
+            _terminate_compiler_tree(process)
+            process.wait()
+            # Collect already-buffered diagnostics, but never wait on an escaped
+            # descendant holding a pipe open. Incomplete output cannot certify.
+            drain_deadline = time.monotonic() + 1
+            while reader is not None and time.monotonic() < drain_deadline:
+                chunk = reader()
+                if chunk == b"":
+                    reader = None
+                elif chunk:
+                    keep_chunk(chunk)
+                else:
+                    time.sleep(0.01)
+            if reader is not None and on_truncate is not None:
+                on_truncate()
+            raise
 
 
 def configured_timeout(value, name, fallback):
@@ -474,14 +549,20 @@ class Verifier(VerificationChecks):
             if visible is None or re.search(reserved, visible):
                 issues.append("candidate must preserve the contract scope and instance environment")
             if issues:
-                return dict(status="GUARD_REJECTED", errors=issues, diagnostic="", axioms={}, compiler_checked=False)
+                return dict(status="GUARD_REJECTED", errors=issues, diagnostic="", axioms={},
+                            compiler_checked=False, compiler_invoked=False)
         if self.backend != "lean":
             return dict(status="NOT_RUN", errors=[], diagnostic="", axioms={}, compiler_checked=False)
         start = time.monotonic()
         observed = {"compiler_invoked": False}
         if not reviewed_source:
             header = re.match(r"(?:[^\S\r\n]*\r?\n|[ \t]*import[ \t]+[\w.]+[ \t]*(?:\r?\n|$))*", visible)
-            imports, body = source[:header.end()], source[header.end():]
+            # The masked header may end on a newline inside a block comment.
+            # Split after the last visible import's module name, or before all
+            # comments if there are no imports; both are real token boundaries.
+            import_end = max((match.end() for match in re.finditer(
+                r"(?m)^[ \t]*import[ \t]+[\w.]+", header.group())), default=0)
+            imports, body = source[:import_end], source[import_end:]
             source = f"{imports}\nsection {BENCHMARK_SCOPE}\n{body}\nend {BENCHMARK_SCOPE}\n"
             root_start = source.count("\n") + 1
             source += "".join(f"#check _root_.{name}\n" for name in declarations)
