@@ -123,11 +123,16 @@ def test_non_wait4_timeout_kills_child_and_finishes_diagnostics(tmp_path, parent
         assert ready.exists(), "child did not start"
 
     with (tmp_path / "output.log").open("wb+") as output:
-        with pytest.raises(subprocess.TimeoutExpired):
-            verifier_module.run_compiler([sys.executable, "-S", "-c", parent, child, str(ready),
-                                          str(int(parent_exits))],
-                                         output=output, cwd=tmp_path, timeout=2, local=False,
-                                         max_output_bytes=4096, on_invoke=wait_until_ready)
+        def run():
+            return verifier_module.run_compiler([sys.executable, "-S", "-c", parent, child, str(ready),
+                                                 str(int(parent_exits))],
+                                                output=output, cwd=tmp_path, timeout=2, local=False,
+                                                max_output_bytes=4096, on_invoke=wait_until_ready)
+        if parent_exits:
+            assert run()[0] == 0
+        else:
+            with pytest.raises(subprocess.TimeoutExpired):
+                run()
         output.seek(0)
         log = output.read()
     assert b"parent-ready" in log and b"child-ready" in log
@@ -549,7 +554,12 @@ def test_launcher_false_cannot_claim_compilation(origin, status):
         benchmark.validate_record(row, benchmark.REGISTRY, None)
     row["verification_attempts"] = 0
     if status in {"ERROR", "INTERRUPTED", "TERMINAL_BLOCKED"}:
+        with pytest.raises(ValueError, match="cannot have a process exit code or signal"):
+            benchmark.validate_record(row, benchmark.REGISTRY, None)
+        row["exit_code"] = None
         assert benchmark.validate_record(row, benchmark.REGISTRY, None)["verification_attempts"] == 0
+        with pytest.raises(ValueError, match="cannot have a process exit code or signal"):
+            benchmark.validate_record(dict(row, termination_signal=9), benchmark.REGISTRY, None)
     else:
         with pytest.raises(ValueError):
             benchmark.validate_record(row, benchmark.REGISTRY, None)
@@ -723,9 +733,79 @@ def test_exported_task_contains_exact_public_contract_signatures(tmp_path):
     assert "def p (m : ℕ) (R x : ℝ) : ℝ" in task
     contract = (folder / "contract.lean").read_text(encoding="utf-8")
     import re
-    for certificate, root in zip(manifest["contract"]["certificates"], manifest["contract"]["roots"]):
+    assert len(manifest["contract"]["certificates"]) == len(manifest["contract"]["roots"])
+    for certificate, root in zip(manifest["contract"]["certificates"], manifest["contract"]["roots"], strict=True):
         name = certificate.rsplit(".", 1)[-1]
         signature = re.search(rf"(?ms)^theorem {name}\b.*?(?= :=\n  _root_\.ProofMeshBaseline\.)", contract)[0]
         signature = signature.replace(f"theorem {name}", f"theorem {root.rsplit('.', 1)[-1]}")
         signature = signature.replace("_root_.ProofMeshBaseline.p", "p")
         assert signature in task
+
+
+@pytest.mark.parametrize("origin", ["historical_external", "local_lean"])
+@pytest.mark.parametrize("status", ["GUARD_REJECTED", "NOT_RUN", "ENV_BLOCKED", "ERROR"])
+def test_no_compiler_cannot_claim_axiom_evidence(origin, status):
+    _, row = _reference_receipt()
+    root = row["verified_parts"][0]
+    row.update(origin=origin, status=status, mathematical_target_passed=False,
+               launcher_invoked=False, compiler_invoked=False, verification_attempts=0,
+               exit_code=None, axioms={}, verified_parts=[])
+    assert benchmark.validate_record(row, benchmark.REGISTRY, None)["verification_attempts"] == 0
+    for changes in ({"axioms": {root: []}}, {"axioms": {root: []}, "verified_parts": [root]},
+                    {"axiom_report_issues": {root: "missing"}}):
+        with pytest.raises(ValueError, match="zero compiler invocations cannot have"):
+            benchmark.validate_record(dict(row, **changes), benchmark.REGISTRY, None)
+    del row["axioms"], row["verified_parts"]
+    assert benchmark.validate_record(row, benchmark.REGISTRY, None)["status"] == status
+
+
+def test_zero_call_log_cannot_contain_hidden_ambiguous_axiom_reports(tmp_path):
+    _, row = _reference_receipt()
+    candidate = b"theorem root : True := True.intro\n"
+    log = "'root' does not depend on any axioms\n'root' depends on axioms: [propext]\n"
+    (tmp_path / "candidate.lean").write_bytes(candidate)
+    (tmp_path / "lean.log").write_bytes(log.encode())
+    row.update(origin="historical_external", status="ENV_BLOCKED", mathematical_target_passed=False,
+               launcher_invoked=False, compiler_invoked=False, verification_attempts=0,
+               exit_code=None, axioms={}, verified_parts=[],
+               **benchmark.source_counts(candidate), **benchmark.diagnostic_counts(log),
+               candidate_sha256=benchmark.digest(candidate), log_sha256=benchmark.digest(log.encode()),
+               evidence_files={"candidate": "candidate.lean", "log": "lean.log"})
+    with pytest.raises(ValueError, match="zero compiler invocations cannot have axiom reports"):
+        benchmark.validate_record(row, benchmark.REGISTRY, tmp_path)
+
+
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("code", [0, 1])
+def test_exited_launcher_drains_and_cleans_inherited_stdout(tmp_path, local, code):
+    ready = tmp_path / "child.pid"
+    child = ("import os, sys, time; from pathlib import Path; "
+             "print('child output', flush=True); "
+             "Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)")
+    parent = ("import subprocess, sys, time; from pathlib import Path; "
+              "subprocess.Popen([sys.executable, '-S', '-c', sys.argv[1], sys.argv[2]]); "
+              "exec('while not Path(sys.argv[2]).exists(): time.sleep(0.02)'); "
+              "print('parent done', flush=True); sys.exit(int(sys.argv[3]))")
+    truncated = []
+    with (tmp_path / "output.log").open("wb+") as output:
+        actual, _ = verifier_module.run_compiler([sys.executable, "-S", "-c", parent, child,
+                                                 str(ready), str(code)], output=output, cwd=tmp_path,
+                                                timeout=10, local=local, max_output_bytes=4096,
+                                                on_truncate=lambda: truncated.append(True))
+        output.seek(0)
+        assert b"parent done" in output.read()
+        output.seek(0)
+        assert b"child output" in output.read()
+    assert actual == code and not truncated
+    _assert_child_stopped(int(ready.read_text()))
+
+
+def test_exited_launcher_bounded_drain_marks_incomplete_output(tmp_path, monkeypatch):
+    # Simulate a pipe that never reports EOF (for example an escaped process).
+    monkeypatch.setattr(verifier_module, "_available_pipe_reader", lambda _: lambda: None)
+    truncated = []
+    with (tmp_path / "output.log").open("wb+") as output:
+        code, _ = verifier_module.run_compiler([sys.executable, "-S", "-c", "pass"], output=output,
+                                               cwd=tmp_path, timeout=5, local=False, max_output_bytes=4096,
+                                               on_truncate=lambda: truncated.append(True))
+    assert code == 0 and truncated == [True]

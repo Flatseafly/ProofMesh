@@ -384,6 +384,8 @@ def validate_record(row, registry, evidence_dir):
             require(type(row.get("verification_attempts")) is int and row["verification_attempts"] == 0,
                     "launcher not invoked requires zero compiler invocations")
             require(not passed, "STRICT_PASS requires a launcher invocation")
+            require(row.get("exit_code") is None and row.get("termination_signal") is None,
+                    "launcher not invoked cannot have a process exit code or signal")
     compiled = status in {"COMPILE_FAILED", "AUDIT_FAILED", "TIMEOUT", "RESOURCE_LIMIT",
                           "ROOT_MISSING", "CONTRACT_MISMATCH", "SEMANTIC_REVIEW_REQUIRED"}
     if no_compile:
@@ -438,6 +440,13 @@ def validate_record(row, registry, evidence_dir):
     require(all(name in axioms and set(axioms[name]) <= STANDARD_AXIOMS for name in parts),
             "verified parts require approved axiom reports")
     require(set(parts).isdisjoint(issues), "verified parts conflict with axiom report issues")
+    # A zero-call record cannot contain observations from a Lean audit. This
+    # applies to preflight failures and to other explicitly uninvoked states.
+    no_audit = (no_compile or row.get("launcher_invoked") is False
+                or row.get("compiler_invoked") is False or row.get("verification_attempts") == 0)
+    if no_audit and not passed:
+        require(not axioms and not parts and not issues,
+                "zero compiler invocations cannot have axiom observations, issues or verified parts")
     if passed:
         require(origin in REAL_ORIGINS, "only real verifier records may claim STRICT_PASS")
         require("compiler_invoked" not in row or row["compiler_invoked"] is True,
@@ -482,12 +491,14 @@ def validate_record(row, registry, evidence_dir):
         # Include reports not mentioned in the receipt, including ambiguous
         # reports that cannot appear in its successful observations map.
         targets = set(axioms) | set(issues) | Verifier._reported_axiom_names(text)
-        if not no_compile and row.get("launcher_invoked") is not False:
+        if not no_audit:
             targets.update(contract["roots"])
             if origin == "local_lean":
                 targets.update(contract["certificates"])
                 if row["candidate_sha256"] == manifest["reference"]["sha256"]:
                     targets.update(contract["reference_audits"])
+        require(not no_audit or not targets,
+                "zero compiler invocations cannot have axiom reports in the log")
         observed = {}
         Verifier._module_result(text, row.get("exit_code") if type(row.get("exit_code")) is int else 0,
                                 None, sorted(targets), observed)

@@ -382,6 +382,23 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
     with process:
         reader = None
         peak = None
+
+        def drain_remaining():
+            # No blocking reads: a descendant may have escaped the group or
+            # retained the pipe. Incomplete diagnostics cannot certify a pass.
+            nonlocal reader
+            drain_deadline = time.monotonic() + 1
+            while reader is not None and time.monotonic() < drain_deadline:
+                chunk = reader()
+                if chunk == b"":
+                    reader = None
+                elif chunk:
+                    keep_chunk(chunk)
+                else:
+                    time.sleep(0.01)
+            if reader is not None and on_truncate is not None:
+                on_truncate()
+
         try:
             if job is not None:
                 try:
@@ -416,11 +433,13 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
                             peak = round(usage.ru_maxrss / divisor, 2)
                     else:
                         process.poll()
-                if process.returncode is not None and reader is None:
-                    # The launcher can exit while descendants with closed or
-                    # redirected stdout still occupy its process group.
+                if process.returncode is not None:
+                    # Preserve the main process result. Descendants may keep
+                    # stdout open (or redirect it) after the launcher exits.
+                    code = process.returncode
                     _terminate_compiler_tree(process, job)
-                    return process.returncode, peak
+                    drain_remaining()
+                    return code, peak
                 if time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(cmd, timeout)
                 if not chunk:
@@ -428,19 +447,7 @@ def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=N
         except BaseException:
             _terminate_compiler_tree(process, job)
             process.wait()
-            # Collect already-buffered diagnostics, but never wait on an escaped
-            # descendant holding a pipe open. Incomplete output cannot certify.
-            drain_deadline = time.monotonic() + 1
-            while reader is not None and time.monotonic() < drain_deadline:
-                chunk = reader()
-                if chunk == b"":
-                    reader = None
-                elif chunk:
-                    keep_chunk(chunk)
-                else:
-                    time.sleep(0.01)
-            if reader is not None and on_truncate is not None:
-                on_truncate()
+            drain_remaining()
             raise
         finally:
             if job is not None:
