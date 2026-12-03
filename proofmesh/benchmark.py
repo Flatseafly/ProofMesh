@@ -348,8 +348,7 @@ def validate_record(row, registry, evidence_dir):
     passed = row.get("mathematical_target_passed", False)
     require(type(passed) is bool and (status == "STRICT_PASS") == passed,
             "STRICT_PASS and mathematical_target_passed disagree")
-    no_compile = status in {"GUARD_REJECTED", "NOT_RUN"} or (
-        status == "ENV_BLOCKED" and row.get("compiler_invoked") is False)
+    no_compile = status in {"GUARD_REJECTED", "NOT_RUN", "ENV_BLOCKED"}
     unknown = ("compiler_invoked" in row and row["compiler_invoked"] is None
                and "verification_attempts" in row and row["verification_attempts"] is None
                and (row.get("launcher_invoked") is True or (status in {"ERROR", "INTERRUPTED"}

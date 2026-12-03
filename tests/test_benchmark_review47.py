@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from proofmesh import benchmark, verifier as verifier_module
-from proofmesh.guard import visible_source
+from proofmesh.guard import check_lean_source, visible_source
 from proofmesh.verifier import Verifier
 
 
@@ -281,6 +281,18 @@ def test_environment_blocked_zero_invocations(origin):
                compiler_invoked=False, launcher_invoked=False, verification_attempts=0,
                exit_code=None, axioms={}, verified_parts=[])
     assert benchmark.validate_record(row, benchmark.REGISTRY, None)["verification_attempts"] == 0
+    for count in (1, -1, None, True):
+        with pytest.raises(ValueError, match="zero compiler invocations"):
+            benchmark.validate_record(dict(row, verification_attempts=count), benchmark.REGISTRY, None)
+    for flag in (True, None, 0, 1):
+        with pytest.raises(ValueError, match="compiler_invoked=false"):
+            benchmark.validate_record(dict(row, compiler_invoked=flag, launcher_invoked=True), benchmark.REGISTRY, None)
+    with pytest.raises(ValueError, match="zero compiler invocations"):
+        benchmark.validate_record(dict(row, compiler_invoked=True, launcher_invoked=True,
+                                       verification_attempts=1), benchmark.REGISTRY, None)
+    # Preserve compatibility with older records that omit the explicit flag.
+    del row["compiler_invoked"]
+    assert benchmark.validate_record(row, benchmark.REGISTRY, None)["verification_attempts"] == 0
     with pytest.raises(ValueError, match="zero compiler invocations"):
         benchmark.validate_record(dict(row, verification_attempts=1), benchmark.REGISTRY, None)
 
@@ -352,3 +364,53 @@ def test_reference_runner_requires_current_contract(tmp_path, monkeypatch, missi
     assert result["status"] == ("ERROR" if missing_cert else "STRICT_PASS")
     assert result["mathematical_success_certified"] is not missing_cert
     assert result["contract_sha256"] == contract["checks"]["sha256"]
+
+
+@pytest.mark.parametrize("header", ["import  Mathlib", "  import Mathlib", "import\tMathlib",
+                                    "\timport  Mathlib", "import Mathlib  "])
+def test_spaced_import_passes_real_guard_and_wrapper(monkeypatch, header):
+    source = header + "\ntheorem root : True := True.intro\n"
+    guard = check_lean_source(source, allowed_imports={"Mathlib"})
+    assert guard.ok and guard.imports == ["Mathlib"]
+    compiled = []
+
+    def compiler(command, *, output, on_invoke, **_):
+        on_invoke(command)
+        compiled.append(Path(command[-1]).read_text(encoding="utf-8"))
+        output.write(b"'root' does not depend on any axioms\n")
+        return 0, None
+
+    # Stub only the compiler. The real guard and source wrapper must agree.
+    monkeypatch.setattr(verifier_module, "run_compiler", compiler)
+    verifier = Verifier(backend="lean", l1_sandbox="none", unsafe_host_l1=True)
+    result = verifier.verify_module(source, declarations=["root"], allowed_imports=["Mathlib"])
+    assert result["status"] == "VERIFIED" and result["compiler_invoked"] is True
+    assert len(compiled) == 1
+    assert compiled[0].index(header.rstrip()) < compiled[0].index("section ProofMeshBenchmarkCandidate")
+
+
+@pytest.mark.parametrize("source", [
+    "  import  Secret.Module\ntheorem root : True := True.intro\n",
+    "import  Mathlib Secret.Module\ntheorem root : True := True.intro\n",
+    "import  Mathlib\ntheorem root : True := True.intro\n  import  Secret.Module\n",
+    "import  Mathlib\ntheorem root : True := True.intro\n-- import Mathlib\n",
+])
+def test_spaced_import_does_not_weaken_guard(source):
+    assert not check_lean_source(source, allowed_imports={"Mathlib"}).ok
+
+
+def test_environment_blocked_history_import_rejects_claimed_compilation(tmp_path):
+    _, row = _reference_receipt()
+    row.update(origin="historical_external", status="ENV_BLOCKED", mathematical_target_passed=False,
+               compiler_invoked=False, launcher_invoked=False, verification_attempts=0,
+               exit_code=None, axioms={}, verified_parts=[])
+    path = tmp_path / "record.json"
+    benchmark.write_json(path, row)
+    accepted = tmp_path / "accepted.json"
+    assert benchmark.main(["import-history", str(path), "--output", str(accepted)]) == 0
+    assert benchmark.read_json(accepted)[0]["verification_attempts"] == 0
+    row.update(compiler_invoked=True, launcher_invoked=True, verification_attempts=1)
+    benchmark.write_json(path, row)
+    rejected = tmp_path / "rejected.json"
+    assert benchmark.main(["import-history", str(path), "--output", str(rejected)]) == 1
+    assert not rejected.exists()
