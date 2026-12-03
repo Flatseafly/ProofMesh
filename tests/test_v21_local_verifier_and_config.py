@@ -69,7 +69,7 @@ def test_dual_role_http(service, tmp_path, capsys):
         shared._heartbeat()
         success(base, keys["alice"], "create_task", **task("example"))
         # The planner's own leased session uses the planner's draft worker.
-        success(base, keys["alice"], "claim_node", node_id="exampleRoot", agent_id="alice:window")
+        success(base, keys["alice"], "claim_node", node_id="exampleRoot", agent_id="alice:window", model_id="gpt-5.4")
         args = dict(node_id="exampleRoot", agent_id="alice:window", proof_body="by trivial")
         draft = clients.submit(success, base, keys["alice"], "verify_draft", **args)
         wait_queued(service.verifier)
@@ -113,7 +113,7 @@ def test_fallback(tmp_path):
             if mode == "disabled":
                 pool.affinity_grace_seconds = 0
             service.create_task(**task("fallback"))
-            service.claim_node("fallbackRoot", "alice:editor")
+            service.claim_node("fallbackRoot", "alice:editor", model_id="gpt-5.4")
             pool.record_heartbeat("alice-local", trusted=True, member_id="alice", backend="lean" if mode == "wrong-backend" else "mock",
                                   active_jobs=int(mode == "saturated"), capabilities={"kinds": ["L2" if mode == "wrong-kind" else "L1"]})
             if mode == "stale":
@@ -139,7 +139,7 @@ def test_available_slot_and_own_priority(service):
     pool = service.verifier
     for member in ("alice", "bob"):
         service.create_task(**task(member))
-        service.claim_node(member + "Root", member)
+        service.claim_node(member + "Root", member, model_id="gpt-5.4")
     pool.record_heartbeat("local", trusted=True, member_id="alice", backend="mock", capabilities={"kinds": ["L1"]})
     with ThreadPoolExecutor(3) as clients:
         bob = clients.submit(service.verify_draft, "bobRoot", "bob", "by trivial")
@@ -173,7 +173,7 @@ def test_available_slot_and_own_priority(service):
 def test_reclaim_releases_slot_and_affinity(service):
     pool = service.verifier
     service.create_task(**task("retry"))
-    service.claim_node("retryRoot", "alice")
+    service.claim_node("retryRoot", "alice", model_id="gpt-5.4")
     pool.record_heartbeat("local", trusted=True, member_id="alice", backend="mock", capabilities={"kinds": ["L1"]})
     with ThreadPoolExecutor(1) as clients:
         proof = clients.submit(service.verify_draft, "retryRoot", "alice", "by trivial")

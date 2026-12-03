@@ -20,6 +20,8 @@
 | **C** workhorse | ~60–70% | ~40–50% | 30–45% |
 | **U** unknown | 低于下限或三榜均未收录 | | |
 
+C 档模型（如 DeepSeek V4.1 Flash）和 U 档模型只能认领 S、A、B 档模型通过 `submit_skeleton` 提交的骨架孔，用 `submit_proof` 补全。自动派发和按 ID 认领都检查骨架来源。普通子命题即使标为 `chore`，也只按其原始来源派发。
+
 ## 目录（45 个模型）
 
 | 档位 | 模型 | FrontierMath v2 T1-3 | MathArena | AA HLE-Diamond | 备注 |

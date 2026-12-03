@@ -48,7 +48,7 @@ def make_dag(svc):
 
 
 def prove(svc, name, body, **kwargs):
-    svc.claim_node(name, "prover")
+    svc.claim_node(name, "prover", model_id="gpt-5.4")
     result = svc.submit_proof(name, "prover", body, **kwargs)
     assert result["ok"], result["diagnostic"]
     assert result["compiler_checked"] == (svc.verifier.backend == "lean")
@@ -60,7 +60,7 @@ def exercise_dag(svc):
     assert task["shared_prelude"] == prelude
     assert [(n["node_id"], n["depends_on"]) for n in svc.list_open_nodes("dag")] == [
         ("sub_1", []), ("sub_2", ["sub_1"]), ("sub_3", ["sub_2"])]
-    claim = svc.claim_node("sub_2", "prover")
+    claim = svc.claim_node("sub_2", "prover", model_id="gpt-5.4")
     assert claim["depends_on"] == ["sub_1"] and claim["shared_prelude"] == prelude
     assert claim["signature"] == f"theorem goal (sub_1 : ({WITNESS})) : {WITNESS}"
     assert prelude in claim["template"] and f"example : Prop := ({WITNESS})" in claim["template"]
@@ -121,14 +121,14 @@ def test_dep_validation_and_pruning():
                                 child_specs=[child("a", dep), child("b")], glue_proof="by trivial")
         assert not svc.list_tasks()
         make_dag(svc)
-        svc.claim_node("sub_1", "p")
+        svc.claim_node("sub_1", "p", model_id="gpt-5.4")
         for dep in ("sub_2", "root"):
             with pytest.raises(ValueError, match="cycle"):
                 svc.submit_refinement("sub_1", "p", [child("a", dep), child("b")], "by exact a")
         svc.replan_node("sub_1", child_specs=[child("inner", imports=["Lib.A"])], glue_proof="by exact inner")
         svc.replan_node("sub_2", child_specs=[child("other", "inner"), child("next", "other")],
                         glue_proof="by exact sub_1")
-        assert "import Lib.A\n" in svc.claim_node("next", "p")["template"]
+        assert "import Lib.A\n" in svc.claim_node("next", "p", model_id="gpt-5.4")["template"]
         with pytest.raises(ValueError, match=r"cannot prune node\(s\) referenced by active depends_on: inner"):
             svc.replan_node("sub_1", proof_body="by trivial")
         assert "inner" in {n["node_id"] for n in svc.list_open_nodes("dag")}
@@ -145,7 +145,7 @@ def test_refinement_rechecks_edges_after_compilation(monkeypatch):
         svc = ProofMeshService(db, Verifier("mock"))
         make_dag(svc)
         svc.replan_node("sub_1", child_specs=[child("inner")], glue_proof="by exact inner")
-        svc.claim_node("sub_2", "p")
+        svc.claim_node("sub_2", "p", model_id="gpt-5.4")
         verify = svc.verifier.verify
 
         def prune_during_compile(*args, **kwargs):
@@ -170,7 +170,7 @@ def test_skeleton_and_legacy_defaults(tmp_path):
     import_gap.main([str(lease), "--db", str(store), "--skeleton", str(skeleton), "--verifier-backend", "mock"])
     with closing(ProofMeshDB(store)) as db:
         svc = ProofMeshService(db, Verifier("mock"))
-        claim = svc.claim_node("b", "p")
+        claim = svc.claim_node("b", "p", model_id="gpt-5.4")
         assert WITNESS in claim["signature"] and claim["depends_on"] == ["a"]
         assert "def Witness" in claim["shared_prelude"]
         # Reopen a populated pre-v0.4 schema twice to exercise both migration paths.

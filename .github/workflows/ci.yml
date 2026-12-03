@@ -45,4 +45,4 @@ jobs:
           PROOFMESH_REQUIRE_TEST_LEAN: '1'
           PROOFMESH_L1_SANDBOX: none
           PROOFMESH_UNSAFE_HOST_L1: '1'
-        run: pytest -q tests/test_skeleton.py -k real_lean
+        run: pytest -q tests/test_skeleton.py tests/test_import_signatures.py -k real_lean

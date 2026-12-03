@@ -91,7 +91,7 @@ def test_report_flags_routing_contradiction(service):
 def test_report_flags_repeats_family_spread_and_churn(service):
     service.create_task(**task("tree"))
     service.set_node_guidance("treeRoot", "[meta] 预计 10min·A；退出：同族失败 2 次")
-    service.claim_node("treeRoot", "alice", model_id="deepseek-v4.1-flash")
+    service.claim_node("treeRoot", "alice", model_id="qwen4-max")
     service.report_failure("treeRoot", "alice", "LOCAL_STUCK", "first")
     service.claim_node("treeRoot", "bob", model_id="claude-fable-5-2")
     service.report_failure("treeRoot", "bob", "LOCAL_STUCK", "second")
@@ -189,7 +189,7 @@ def test_full_report_hides_raw_member_and_family(service):
     service.create_task(**task("tree"))
     service.set_node_guidance("treeRoot", "[meta] 预计 10min·A")
     service.claim_node("treeRoot", "secret-agent-42", model_family="secret-family-9",
-                       model_id="deepseek-v4.1-flash")
+                       model_id="qwen4-max")
     live = service.get_metacognition_report("tree", detail="full")
     assert live["nodes"][0]["claimed"] is True
     service.report_failure("treeRoot", "secret-agent-42", "LOCAL_STUCK", "one",
@@ -205,7 +205,7 @@ def test_full_report_hides_raw_member_and_family(service):
 def test_verified_node_keeps_history_without_intervention(service):
     service.create_task(**task("tree"))
     service.set_node_guidance("treeRoot", "[meta] 预计 10min·A")
-    service.claim_node("treeRoot", "alice", model_id="deepseek-v4.1-flash")
+    service.claim_node("treeRoot", "alice", model_id="qwen4-max")
     service.report_failure("treeRoot", "alice", "LOCAL_STUCK", "one")
     service.claim_node("treeRoot", "bob", model_id="claude-fable-5-2")
     service.report_failure("treeRoot", "bob", "LOCAL_STUCK", "two")
@@ -256,7 +256,7 @@ def test_monitor_failure_is_isolated(service, monkeypatch):
     assert "RuntimeError" in report["error"] and report["recommended_actions"] == []
     assert report["summary"]["highest_severity"] == "none"
     # Normal work must keep flowing while the monitor is broken.
-    service.claim_node("treeRoot", "alice", model_id="deepseek-v4.1-flash")
+    service.claim_node("treeRoot", "alice", model_id="qwen4-max")
     assert service.list_open_nodes("tree") == []
 
 

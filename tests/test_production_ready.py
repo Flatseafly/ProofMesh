@@ -97,7 +97,7 @@ def test_helper_rpc_checkpoint_and_import_policy(monkeypatch):
             svc.create_task(MODULE, STATEMENT, imports=[MODULE])
         svc.create_task(MODULE, STATEMENT, imports=[LI_LIU], allowed_imports=["ResearchSupport.GRH"],
                         task_id="test", root_node_id="root")
-        claim = svc.claim_node("root", "agent")
+        claim = svc.claim_node("root", "agent", model_id="gpt-5.4")
         assert set(claim["allowed_imports"]) == {LI_LIU, "ResearchSupport.GRH"}
         specs = children("left", "right")
         specs[0]["imports"] = ["Sneaky.Mod"]
@@ -107,9 +107,9 @@ def test_helper_rpc_checkpoint_and_import_policy(monkeypatch):
         glue = "private theorem keep (p : Prop) (h : p) : p := h"
         assert svc.submit_refinement("root", "agent", specs, "by exact keep _ left", helpers=glue)["ok"]
         for node in ("left", "right"):
-            svc.claim_node(node, "first")
+            svc.claim_node(node, "first", model_id="gpt-5.4")
             svc.save_checkpoint(node, "first", "by sorry", release=True, helpers=SIBLING_HELPERS)
-            assert peer_value(svc.claim_node(node, "second")["draft_checkpoint"]["helpers"]) == SIBLING_HELPERS
+            assert peer_value(svc.claim_node(node, "second", model_id="gpt-5.4")["draft_checkpoint"]["helpers"]) == SIBLING_HELPERS
             rejected = svc.verify_draft(node, "second", "by sorry", helpers="axiom helper : False")
             assert not rejected["guard_ok"] and "axiom" in rejected["diagnostic"]
             assert svc.submit_proof(node, "second", "by intro n; exact aux n", helpers=SIBLING_HELPERS)["ok"]
@@ -124,7 +124,7 @@ def test_migrate_populated_database_twice(tmp_path):
     with closing(ProofMeshDB(path)) as db:
         svc = ProofMeshService(db, Verifier("mock"))
         svc.create_task(MODULE, "True", imports=[LI_LIU], task_id="old", root_node_id="root")
-        svc.claim_node("root", "agent")
+        svc.claim_node("root", "agent", model_id="gpt-5.4")
         svc.save_checkpoint("root", "agent", "by trivial", release=True)
     with closing(sqlite3.connect(path)) as conn:
         for table, col in (("nodes", "glue_helpers"), ("tasks", "allowed_imports"), ("nodes", "verified_helpers")):
@@ -137,7 +137,7 @@ def test_migrate_populated_database_twice(tmp_path):
             assert tuple(db.conn.execute("SELECT verified_helpers, glue_helpers FROM nodes").fetchone()) == ("", "")
     with closing(ProofMeshDB(path)) as db:
         svc = ProofMeshService(db, Verifier("mock"))
-        checkpoint = svc.claim_node("root", "next")["draft_checkpoint"]
+        checkpoint = svc.claim_node("root", "next", model_id="gpt-5.4")["draft_checkpoint"]
         assert svc.submit_proof("root", "next", peer_value(checkpoint["partial_code"]))["ok"]
         assert svc.get_merged_proof("old")["status"] == "MERGED"
 
@@ -172,7 +172,7 @@ def test_concurrent_compiles_and_live_diagnostics(monkeypatch):
         svc = ProofMeshService(db, verifier)
         for i in range(6):
             svc.create_task(MODULE, "True", root_node_id=f"n{i}")
-            svc.claim_node(f"n{i}", "a")
+            svc.claim_node(f"n{i}", "a", model_id="gpt-5.4")
         with ThreadPoolExecutor(max_workers=6) as pool:
             jobs = [pool.submit(svc.verify_draft if i % 2 else svc.submit_proof, f"n{i}", "a", "by trivial")
                     for i in range(6)]
@@ -205,7 +205,7 @@ def test_lean_436_multiline_collision_and_merge(lean_project, tmp_path, monkeypa
 
         with ThreadPoolExecutor(max_workers=3) as pool:
             replacement = pool.submit(prepare_replacement)
-            svc.claim_node("left", "planner")
+            svc.claim_node("left", "planner", model_id="gpt-5.4")
             with pytest.raises(ValueError, match="unclosed"):
                 svc.verify_draft("left", "planner", "by intro n; rfl", helpers="namespace Elsewhere")
             unknown = "missingLemma" + "X" * 500
@@ -217,7 +217,7 @@ def test_lean_436_multiline_collision_and_merge(lean_project, tmp_path, monkeypa
             proof = "by\n  intro n\n  exact aux n"
 
             def submit_leaf(node):
-                svc.claim_node(node, "prover")
+                svc.claim_node(node, "prover", model_id="gpt-5.4")
                 result = svc.submit_proof(node, "prover", proof, helpers=SIBLING_HELPERS)
                 assert result["ok"] and result["compiler_checked"], result["diagnostic"]
 

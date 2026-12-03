@@ -99,7 +99,7 @@ def test_real_bwrap_audits_leaf_and_glue(lean_project):
         def audit_child(case):
             term, axiom = case
             node = "child_" + term
-            service.claim_node(node, "peer")
+            service.claim_node(node, "peer", model_id="gpt-5.4")
             result = service.submit_proof(node, "peer", "by exact " + term)
             assert result["compiler_checked"] and "unapproved axioms: " + axiom in result["diagnostic"]
             with pytest.raises(ValueError, match="unapproved axioms"):
@@ -116,7 +116,7 @@ def test_checkpoint_bounds_and_spotlight(monkeypatch):
     with closing(ProofMeshDB(":memory:")) as db:
         svc = ProofMeshService(db, Verifier("mock"))
         svc.create_task("Conjectures.Demo.Handoff", "True", task_id="task", root_node_id="root")
-        svc.claim_node("root", "alice")
+        svc.claim_node("root", "alice", model_id="gpt-5.4")
         invite = svc.create_invite(role="prover", max_uses=1)["code"]
         issued = svc.redeem_invite(invite, "bob")["token"]
         for leaked in (invite, issued, static_secret):
@@ -136,7 +136,7 @@ def test_checkpoint_bounds_and_spotlight(monkeypatch):
         with authenticated_as("prover", "alice"):
             svc.post_note("task", "peer tip")
         svc.post_note("task", "planner tip", kind="planner_broadcast")
-        claim = svc.claim_next_node("bob")
+        claim = svc.claim_next_node("bob", model_id="gpt-5.4")
         assert claim["untrusted_notes_count"] == 1 and [n["content"] for n in claim["task_bulletin"]] == ["planner tip"]
         boundary = claim["untrusted_data_delimiter"]
         for text in [*claim["draft_checkpoint"].values(), *claim["negative_cache"][0]["[AGENT-HYPOTHESIS]"].values()]:

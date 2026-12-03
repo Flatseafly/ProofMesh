@@ -18,10 +18,11 @@ from proofmesh.verifier import Verifier
 
 
 class Client:
-    def __init__(self, base, agent_id, family):
+    def __init__(self, base, agent_id, family, model_id="unknown"):
         self.base = base
         self.agent_id = agent_id
         self.family = family
+        self.model_id = model_id
         self.counter = 0
         self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                 "clientInfo": {"name": agent_id, "version": "1"}})
@@ -48,6 +49,7 @@ class Client:
         if tool != "list_open_nodes":
             args["agent_id"] = self.agent_id
         if tool == "claim_node":
+            args.setdefault("model_id", self.model_id)
             args.update(model_family=self.family, harness=self.agent_id)
         result = self.rpc("tools/call", {"name": tool, "arguments": args})
         if result["isError"] != expect_error:
@@ -65,7 +67,7 @@ def fetch(base, tail):
 
 
 def run_flow(base, *, exercise_expiry=True, expire_lease=None, expiry_wait=6):
-    claude = Client(base, "claude-code", "claude")
+    claude = Client(base, "claude-code", "claude", "claude-opus-5")
     if len(claude.call("list_open_nodes", task_id=TASK)) != 2:
         raise ValueError("expected two open demo nodes")
     claude.call("claim_node", node_id="sub_1")
@@ -91,7 +93,7 @@ def run_flow(base, *, exercise_expiry=True, expire_lease=None, expiry_wait=6):
             if time.monotonic() >= deadline:
                 raise ValueError("background reconciler did not recover the lease")
             time.sleep(0.1)
-    cursor = Client(base, "cursor", "cursor-demo")
+    cursor = Client(base, "cursor", "cursor-demo", "qwen4-max")
     handoff = cursor.call("claim_node", node_id="sub_1")
     delimiter = handoff["untrusted_data_delimiter"]
     if handoff["negative_cache"][0]["strategy_fingerprint"] != f"<{delimiter}>\ndirect\n</{delimiter}>":
@@ -100,8 +102,8 @@ def run_flow(base, *, exercise_expiry=True, expire_lease=None, expiry_wait=6):
         {"node_id": "sub_1_a", "statement": "2 + 2 ≤ 4"}, {"node_id": "sub_1_b", "statement": "4 ≤ 6"}],
         glue_proof="by\n  exact Nat.le_trans sub_1_a sub_1_b")
     # A new client session resumes later. The committed refinement lives on the server.
-    codex = Client(base, "codex", "gpt")
-    cursor = Client(base, "cursor", "cursor-demo")
+    codex = Client(base, "codex", "gpt", "gpt-5.4")
+    cursor = Client(base, "cursor", "cursor-demo", "qwen4-max")
     for agent, node in [(codex, "sub_1_a"), (cursor, "sub_1_b"), (codex, "sub_2")]:
         claim = agent.call("claim_node", node_id=node)
         agent.call("verify_draft", node_id=node, proof_body="by decide")

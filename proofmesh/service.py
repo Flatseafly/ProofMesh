@@ -24,12 +24,14 @@ except Exception:  # pragma: no cover - import-time isolation
 
 logger = logging.getLogger(__name__)
 from .attribution import canonical_member, infer_model_family, normalize_harness, normalize_harness_version, normalize_model_id
-from .db import FAILURE_CLASSES, NOTE_KINDS, ProofMeshDB, sqlite_count, start_session, touch_presence
+from .db import (FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, ProofMeshDB, sqlite_count, start_session,
+                 touch_presence)
 from .guard import MAX_PROOF_BYTES, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene
 from .invites import InviteService, clean_peer_text, credential_pattern, member_identifier, static_token_map, string
 from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
-from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SOURCES, TIER_RANKS, canonical_model_name, classify_model,
-                          load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
+from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SKELETON_ONLY_TIERS, SOURCES, TIER_RANKS,
+                          canonical_model_name, classify_model, load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
+from .signatures import SignatureIndex
 from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
 from .verifier_pool import pool_snapshot, pool_status, verification_requester
@@ -405,7 +407,7 @@ def replan_children(conn, node, keep_children, specs, imports):
     return kept, prepare_children(remaining, node["node_id"], children), pruned
 
 
-def prune_replanned(conn, node_id, pruned, now):
+def prune_replanned(conn, task_id, node_id, pruned, now):
     ids = json.dumps(sorted(pruned))
     conn.execute("""UPDATE contribution_sessions SET outcome='PRUNED_REPLANNED', ended_at=?,
         active_seconds=MAX(0.0,last_activity_at-started_at)
@@ -413,6 +415,10 @@ def prune_replanned(conn, node_id, pruned, now):
         (now, node_id, ids))
     conn.execute("""UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL
                     WHERE node_id IN (SELECT value FROM json_each(?))""", (ids,))
+    conn.execute("""UPDATE replan_proposals SET status='SUPERSEDED'
+        WHERE task_id=? AND status='PENDING' AND
+              (target_node_id=? OR target_node_id IN (SELECT value FROM json_each(?)))""",
+        (task_id, node_id, ids))
 
 
 def blocker_note(conn, task_id, node_id, content):
@@ -657,13 +663,14 @@ def member_markdown(members):
 
 class ProofMeshService(InviteService):
     def __init__(self, db: ProofMeshDB, verifier=None, tier_overrides=None, *,
-                 max_active_leases_per_member=None, enable_metacognition=False):
+                 max_active_leases_per_member=None, enable_metacognition=False, import_signature_index=None):
         self.tier_overrides = (load_tier_overrides(os.getenv("PROOFMESH_MODEL_TIERS_FILE")) if tier_overrides is None
                                else validate_tier_overrides(tier_overrides))
         catalog = tier_catalog_payload(self.tier_overrides)
         self.model_tiers_summary = dict(sources=list(SOURCES), labels=dict(LABELS), descriptions=dict(RUBRIC),
                                         examples={key: tier["models"][:3] for key, tier in catalog["tiers"].items()})
         self.db = db
+        self.import_signatures = SignatureIndex(import_signature_index)
         self.metacognition_enabled = bool(enable_metacognition)
         # An omitted verifier follows normal backend selection, so a service that creates tasks or
         # submits proofs still compiles with Lean when a toolchain is present. Call sites that never
@@ -769,6 +776,14 @@ class ProofMeshService(InviteService):
             notes = task_notes(conn, task_id, limit, since_id, kind, node_id or None, nonce=nonce)
             return dict(task_id=task_id, peer_policy=PEER_POLICY, latest_note_id=latest or 0,
                         notes=notes, untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}")
+
+    def get_allowed_import_signatures(self, task_id, module_name=None, offset=0):
+        if _identity.get()[0] not in ("prover", "planner", "admin"):
+            raise PermissionError("participant role required")
+        task_identifier(string(task_id, "task_id", 512))
+        with self.db.transaction(write=False) as conn:
+            task = required(conn, "SELECT module_name,allowed_imports FROM tasks WHERE task_id=?", task_id)
+        return self.import_signatures.page(json.loads(task["allowed_imports"]), task["module_name"], module_name, offset)
 
     def list_failure_history(self, task_id, node_id=None, version=None, failure_class=None,
                              strategy_fingerprint=None, limit=20, before_id=None):
@@ -1042,7 +1057,9 @@ class ProofMeshService(InviteService):
                      glue_proof, helpers, proposal["rationale"], contributor, model_id, model_family, harness,
                      classify_model(model_id, self.tier_overrides)["tier"], now)).fetchone()
                 return proposal_response(row)
-            prune_replanned(conn, node_id, pruned, now)
+            if review:
+                reviewed = self._finish_review(conn, review["proposal_id"], "APPROVED", review["review_note"])
+            prune_replanned(conn, node["task_id"], node_id, pruned, now)
             conn.execute("""UPDATE nodes SET version=version+1,replan_count=replan_count+1,status=?,statement=?,imports=?,glue_proof=?,
                             glue_helpers=?,verified_helpers=?,verified_body=?,first_false_family=NULL,
                             first_false_version=NULL,draft_checkpoint=NULL,claimed_by=NULL,lease_expires_at=NULL,
@@ -1057,8 +1074,6 @@ class ProofMeshService(InviteService):
                 start_session(conn, {**current, "version": current["version"] + 1}, current["lease_epoch"],
                               contributor, model_id, model_family, harness, harness_version, started_at)
                 record_activity(conn, current, now, tokens=tokens, result=result, outcome=outcome)
-            if review:
-                reviewed = self._finish_review(conn, review["proposal_id"], "APPROVED", review["review_note"])
             conn.execute("UPDATE tasks SET status='ACTIVE',merged_source=NULL,merge_error=NULL WHERE task_id=?",
                          (node["task_id"],))
             conn.execute("DELETE FROM certificate_jobs WHERE task_id=?", (node["task_id"],))
@@ -1115,7 +1130,7 @@ class ProofMeshService(InviteService):
     def list_replan_proposals(self, task_id, status=None):
         if _identity.get()[0] not in ("prover", "planner", "admin"):
             raise PermissionError("participant role required")
-        if status is not None and status not in ("PENDING", "APPROVED", "REJECTED"):
+        if status is not None and status not in REPLAN_PROPOSAL_STATUSES:
             raise ValueError("invalid proposal status")
         with self.db.transaction(write=False) as conn:
             validate_note_scope(conn, task_id, None)
@@ -1517,6 +1532,22 @@ class ProofMeshService(InviteService):
                     harness_version=harness_version, available_minutes=available_minutes,
                     max_verify_attempts=max_verify_attempts, token_budget=token_budget)
 
+    def _higher_tier_skeleton_holes(self, conn, task_id):
+        # The receipt identifies the exact children, including holes retained by a later
+        # replan. The original lease session identifies the author even after a replan.
+        rows = conn.execute("""SELECT json_extract(r.result_json, '$.holes') AS holes, s.model_id
+            FROM contribution_sessions s JOIN submission_receipts r
+              ON r.operation='submit_skeleton' AND r.member_id=s.member_key AND r.agent_id=s.agent_id
+             AND r.node_id=s.node_id AND r.lease_epoch=s.lease_epoch
+            WHERE s.task_id=? AND s.outcome='DECOMPOSED' AND s.session_id=(
+                SELECT min(original.session_id) FROM contribution_sessions original
+                WHERE original.node_id=s.node_id AND original.lease_epoch=s.lease_epoch)""", (task_id,))
+        holes = set()
+        for row in rows:
+            if classify_model(row["model_id"], self.tier_overrides)["rank"] > TIER_RANKS["C"]:
+                holes.update(hole["node_id"] for hole in json.loads(row["holes"]))
+        return holes
+
     def _lease_node(self, conn, node_id, *, agent_id, model_family, model_id, harness, harness_version,
                     available_minutes, max_verify_attempts, token_budget):
         node = self._node(conn, node_id)
@@ -1527,6 +1558,8 @@ class ProofMeshService(InviteService):
         if minimum and TIER_RANKS[caller_tier] < TIER_RANKS[minimum]:
             if not {"planner", "admin"}.intersection(_identity.get()[2]):
                 raise ModelTierDenied(f"node requires model tier >= {minimum} (got {caller_tier} for {model_id})")
+        if caller_tier in SKELETON_ONLY_TIERS and node_id not in self._higher_tier_skeleton_holes(conn, node["task_id"]):
+            raise ModelTierDenied(f"tier {caller_tier} may only claim holes from a higher-tier model's submit_skeleton")
         if node["backend"] != self.verifier.backend:
             raise ValueError("server verifier backend differs from task backend")
         now = time.time()
@@ -1580,6 +1613,7 @@ class ProofMeshService(InviteService):
                              model_id="unknown"):
         caller = classify_model(model_id, self.tier_overrides)
         blocked = 0
+        outside_skeleton = 0
         tasks = []
         ranked = []
         for row in conn.execute("""SELECT task_id,module_name,owner_planner,priority,tags FROM tasks
@@ -1605,12 +1639,16 @@ class ProofMeshService(InviteService):
                                     ON c.node_id=n.node_id AND c.version=n.version
                                     WHERE n.task_id=? AND n.status='OPEN'""", (task_id,)):
                 failed[failure["node_id"]].add(failure["model_family"].strip().casefold())
+            holes = self._higher_tier_skeleton_holes(conn, task_id) if caller["tier"] in SKELETON_ONLY_TIERS else None
             for node in nodes:
                 if node["status"] != "OPEN":
                     continue
                 minimum = node["min_tier"]
                 if minimum and caller["rank"] < TIER_RANKS[minimum]:
                     blocked += 1
+                    continue
+                if holes is not None and node["node_id"] not in holes:
+                    outside_skeleton += 1
                     continue
                 fit = tier_distance(caller["tier"], node["difficulty"], node["preferred_tier"])
                 key = node["node_id"]
@@ -1630,7 +1668,7 @@ class ProofMeshService(InviteService):
                                            fair_share_load=load, unblock_count=unblocks[key], has_checkpoint=checkpoint,
                                            preferred_match=match, active_leased_in_task=leased)))
         top = heapq.nsmallest(limit, ranked, key=lambda item: item[0])
-        return tasks, [item for _, item in top], caller["tier"], blocked
+        return tasks, [item for _, item in top], caller["tier"], blocked, outside_skeleton
 
     def claim_next_node(self, agent_id, model_family="unknown", harness="unknown", model_id="unknown",
                         harness_version="unknown", available_minutes=None, max_verify_attempts=None,
@@ -1646,9 +1684,12 @@ class ProofMeshService(InviteService):
         self.db.reclaim_expired_leases()
         with self.db.transaction() as conn:
             touch_prover(conn, agent_id, "claim_next_node", options["harness"], options["model_id"])
-            _, queue, caller_tier, blocked = self._dispatch_candidates(
+            _, queue, caller_tier, blocked, outside_skeleton = self._dispatch_candidates(
                 conn, family, tags, 1, preferred_task_id, included, excluded, options["model_id"])
             if not queue:
+                if outside_skeleton:
+                    return dict(dispatched=False, node_id=None, reason=f"tier {caller_tier} requires an eligible skeleton hole",
+                                caller_tier=caller_tier, blocked_by_min_tier=blocked, blocked_by_skeleton_scope=outside_skeleton)
                 if blocked:
                     return dict(dispatched=False, node_id=None, reason="no eligible open nodes for model tier",
                                 caller_tier=caller_tier, blocked_by_min_tier=blocked)
@@ -1673,9 +1714,9 @@ class ProofMeshService(InviteService):
         family = infer_model_family(canonical_model_name(model_id), family)
         self.db.reclaim_expired_leases()
         with self.db.transaction(write=False) as conn:
-            tasks, queue, caller_tier, blocked = self._dispatch_candidates(conn, family, tags, limit, model_id=model_id)
+            tasks, queue, caller_tier, blocked, outside_skeleton = self._dispatch_candidates(conn, family, tags, limit, model_id=model_id)
             return dict(backend=self.verifier.backend, active_tasks=tasks, queue=queue,
-                        caller_tier=caller_tier, blocked_by_min_tier=blocked)
+                        caller_tier=caller_tier, blocked_by_min_tier=blocked, blocked_by_skeleton_scope=outside_skeleton)
 
     def renew_lease(self, node_id, agent_id):
         with self.db.transaction() as conn:
@@ -1827,6 +1868,9 @@ class ProofMeshService(InviteService):
             touch_prover(conn, agent_id, action, node["harness"], node["model_id"])
             children = []
             if specs is not None:
+                tier = classify_model(node["model_id"], self.tier_overrides)["tier"]
+                if tier in SKELETON_ONLY_TIERS:
+                    raise ModelTierDenied(f"tier {tier} must complete the claimed hole with submit_proof")
                 minimum, maximum = (1, 8) if action == "submit_skeleton" else (2, 4)
                 children = child_nodes(specs, node["imports"], node["module_name"], node["allowed_imports"],
                                        min_children=minimum, max_children=maximum)

@@ -128,7 +128,7 @@ def test_g4_all_submission_paths_validate_fragments(svc):
         with pytest.raises(ValueError, match="end"):
             svc.create_task(name, "True", **kwargs)
     svc.create_task(name, "True", root_node_id="root")
-    svc.claim_node("root", "alice")
+    svc.claim_node("root", "alice", model_id="gpt-5.4")
     for op in (svc.submit_proof, svc.verify_draft):
         for body, helpers in (("end", ""), ("by trivial", "end")):
             with pytest.raises(ValueError, match="end"):
@@ -163,7 +163,7 @@ def test_g4_lean_kernel_accepts_frozen_root(tmp_path):
             svc = ProofMeshService(db, Verifier("lean", lean_bin=lean_bin))
             svc.create_task(name, statement, task_id="t", root_node_id="root", shared_prelude="def n : Nat := 1",
                             child_specs=[dict(node_id="child", statement="True")], glue_proof=body)
-            svc.claim_node("child", "member")
+            svc.claim_node("child", "member", model_id="gpt-5.4")
             assert svc.submit_proof("child", "member", "by trivial")["ok"]
             merged = svc.get_merged_proof("t")["merged_source"]
             assert merged.index("end ProofMesh.Shared") < merged.index("private abbrev proofMeshRootFrozenContract")
@@ -187,7 +187,7 @@ def test_g6_identity_reservation_and_revocation(svc):
     for index, agent in enumerate(("A_b", "A_b:ide", "Axb:ide")):
         node = f"r{index}"
         svc.create_task("Conjectures.Demo.Identity", "True", root_node_id=node)
-        svc.claim_node(node, agent)
+        svc.claim_node(node, agent, model_id="gpt-5.4")
     svc.revoke_member_token(member["token_id"])
     with svc.db.transaction(write=False) as conn:
         assert [tuple(r) for r in conn.execute("SELECT status,claimed_by FROM nodes ORDER BY node_id")] == [
@@ -326,7 +326,7 @@ def test_g6_failure_requires_distinct_members_and_trusted_compiler(svc, checked_
         ("alice:terminal", "two", True, "OPEN"),
         ("bob", "three", False, "NEEDS_REPLAN"),
     ]:
-        svc.claim_node("r", agent, model_family=family)
+        svc.claim_node("r", agent, model_family=family, model_id="gpt-5.4")
         if checked:
             checked_failure(svc, "r")
         result = svc.report_failure("r", agent, "STATEMENT_FALSE", "counterexample", lean_error_digest="peer claim")

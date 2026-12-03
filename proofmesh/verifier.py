@@ -709,24 +709,11 @@ class Verifier(VerificationChecks):
         start = time.monotonic()
         observed = {"compiler_invoked": False, "launcher_invoked": False}
         if not reviewed_source:
-            header = re.match(r"(?:[^\S\r\n]*\r?\n|[ \t]*import[ \t]+[\w.]+[ \t]*(?:\r?\n|$))*", visible)
-            # The masked header may end on a newline inside a block comment.
-            # Split after the last visible import's module name, or before all
-            # comments if there are no imports; both are real token boundaries.
-            import_end = max((match.end() for match in re.finditer(
-                r"(?m)^[ \t]*import[ \t]+[\w.]+", header.group())), default=0)
-            imports, body = source[:import_end], source[import_end:]
-            source = (f'{imports}\n#check "{LEAN_START_MARKER}"\n'
-                      f"section {BENCHMARK_SCOPE}\n{body}\nend {BENCHMARK_SCOPE}\n")
-            root_start = source.count("\n") + 1
-            source += "".join(f"#check _root_.{name}\n" for name in declarations)
-            contract_start = source.count("\n") + 1
-            source += trusted_suffix
-            contract_last = contract_start + len(trusted_suffix.splitlines()) - 1
+            source, layout = self._candidate_layout(source, declarations, trusted_suffix)
         else:
             # Preserve the reference bytes as a prefix, including its embedded
             # audits, but always elaborate the evaluator's current contract.
-            source += f'\n#check "{LEAN_START_MARKER}"\n' + trusted_suffix
+            source = self._reference_source(source, trusted_suffix)
         with self._compile_slots:
             errors, checked, peak = self._compile(
                 source, False, False, audit_targets=targets, observed=observed, max_heartbeats=max_heartbeats,
@@ -734,22 +721,66 @@ class Verifier(VerificationChecks):
             )
         if (not reviewed_source and observed["status"] == "COMPILE_FAILED"
                 and not observed.get("diagnostic_truncated")):
-            failures = self._candidate_errors(observed["diagnostic"], observed["requested_command"][-1])
-            audit_lines = set(observed["audit_command_lines"].values())
-            root_error = any(root_start <= line < contract_start for line, _ in failures)
-            # A missing root causes both its #check and the later #print axioms
-            # to fail. Ignore only the exact evaluator-added audit lines for
-            # this classification, never candidate/dependency diagnostics.
-            if root_error and all(root_start <= line <= contract_last or line in audit_lines
-                                  for line, _ in failures):
-                observed["status"] = "ROOT_MISSING"
-            elif failures and all(contract_start <= line <= contract_last for line, _ in failures):
-                if any(re.search(r"(?i)type mismatch", message) for _, message in failures):
-                    observed.update(status="CONTRACT_MISMATCH", semantic_review="REQUIRED_FOR_ALTERNATE_ENCODING")
-                else:
-                    observed["status"] = "SEMANTIC_REVIEW_REQUIRED"
+            status = self._classify_candidate_failure(
+                observed["diagnostic"], observed["requested_command"][-1], layout,
+                observed["audit_command_lines"].values())
+            observed["status"] = status
+            if status == "CONTRACT_MISMATCH":
+                observed["semantic_review"] = "REQUIRED_FOR_ALTERNATE_ENCODING"
         return dict(**observed, errors=errors, compiler_checked=checked, peak_rss_mb=peak,
                     duration_ms=round((time.monotonic() - start) * 1000))
+
+    @staticmethod
+    def _reference_source(source, trusted_suffix):
+        return source + f'\n#check "{LEAN_START_MARKER}"\n' + trusted_suffix
+
+    @staticmethod
+    def _candidate_layout(source, declarations, trusted_suffix):
+        """Build the evaluator-owned source and its exact diagnostic boundaries."""
+        visible = visible_source(source)
+        if visible is None:
+            raise ValueError("unbalanced comment in candidate source")
+        header = re.match(r"(?:[^\S\r\n]*\r?\n|[ \t]*import[ \t]+[\w.]+[ \t]*(?:\r?\n|$))*", visible)
+        # The masked header may end on a newline inside a block comment.
+        # Split after the last visible import's module name, or before all
+        # comments if there are no imports; both are real token boundaries.
+        import_end = max((match.end() for match in re.finditer(
+            r"(?m)^[ \t]*import[ \t]+[\w.]+", header.group())), default=0)
+        imports, body = source[:import_end], source[import_end:]
+        source = (f'{imports}\n#check "{LEAN_START_MARKER}"\n'
+                  f"section {BENCHMARK_SCOPE}\n{body}\nend {BENCHMARK_SCOPE}\n")
+        root_start = source.count("\n") + 1
+        source += "".join(f"#check _root_.{name}\n" for name in declarations)
+        contract_start = source.count("\n") + 1
+        source += trusted_suffix
+        contract_last = contract_start + len(trusted_suffix.splitlines()) - 1
+        return source, (root_start, contract_start, contract_last)
+
+    @staticmethod
+    def _append_module_audits(source, targets, embedded=()):
+        lines = {}
+        for name in targets:
+            if name not in embedded:
+                lines[name] = source.count("\n") + 2
+                source += f"\n#print axioms _root_.{name}\n"
+        return source, lines
+
+    @staticmethod
+    def _classify_candidate_failure(diagnostic, source_path, layout, audit_lines):
+        root_start, contract_start, contract_last = layout
+        failures = Verifier._candidate_errors(diagnostic, source_path)
+        audit_lines = set(audit_lines)
+        root_error = any(root_start <= line < contract_start for line, _ in failures)
+        # A missing root also breaks its appended audit. Only ignore the
+        # evaluator's exact audit lines, never candidate/dependency errors.
+        if root_error and all(root_start <= line <= contract_last or line in audit_lines
+                              for line, _ in failures):
+            return "ROOT_MISSING"
+        if failures and all(contract_start <= line <= contract_last for line, _ in failures):
+            if any(re.search(r"(?i)type mismatch", message) for _, message in failures):
+                return "CONTRACT_MISMATCH"
+            return "SEMANTIC_REVIEW_REQUIRED"
+        return "COMPILE_FAILED"
 
     def _compile(self, source, l2, allow_sorry, audit_target=None, *,
                  audit_targets=(), observed=None, max_heartbeats=None, embedded_audit=()):
@@ -759,11 +790,7 @@ class Verifier(VerificationChecks):
             home_dir.mkdir()
             if audit_target:
                 source += f"\n#print axioms {audit_target}\n"
-            audit_command_lines = {}
-            for name in audit_targets:
-                if name not in embedded_audit:
-                    audit_command_lines[name] = source.count("\n") + 2
-                    source += f"\n#print axioms _root_.{name}\n"
+            source, audit_command_lines = self._append_module_audits(source, audit_targets, embedded_audit)
             if observed is not None:
                 observed["audit_command_lines"] = audit_command_lines
             path.write_bytes(source.encode("utf-8"))

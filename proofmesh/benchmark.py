@@ -244,7 +244,7 @@ def bind_run(directory, binding):
                 marker.rmdir()
             raise
     saved = read_json(path)
-    require(saved["binding"] == binding, "run identity changed: use a new run directory")
+    require(json_bytes(saved["binding"]) == json_bytes(binding), "run identity changed: use a new run directory")
     return saved["run_id"]
 
 
@@ -471,6 +471,8 @@ def validate_record(row, registry, evidence_dir):
         if status in {"COMPILE_FAILED", "ROOT_MISSING", "CONTRACT_MISMATCH", "SEMANTIC_REVIEW_REQUIRED"}:
             require(type(row.get("exit_code")) is int and row["exit_code"] > 0,
                     "compile failure requires a positive exit code")
+            require(row["exit_code"] not in {124, 137, 143},
+                    "compile failure conflicts with a timeout or termination exit code")
         if status == "AUDIT_FAILED":
             require(successful_exit(row), "AUDIT_FAILED requires a successful compiler exit")
         if status in {"ROOT_MISSING", "CONTRACT_MISMATCH", "SEMANTIC_REVIEW_REQUIRED"}:
@@ -584,6 +586,39 @@ def validate_record(row, registry, evidence_dir):
             Verifier._observe_lean_invocation(text, observed)
             require(observed["compiler_invoked"] is not True,
                     "observed compiler evidence conflicts with unknown invocation")
+        if origin == "local_lean" and passed:
+            suffix = asset(registry / row["benchmark_id"], contract["checks"]).decode("utf-8")
+            source = candidate.decode("utf-8")
+            if row["candidate_sha256"] == manifest["reference"]["sha256"]:
+                generated, _ = Verifier._append_module_audits(
+                    Verifier._reference_source(source, suffix), contract["certificates"])
+            else:
+                generated, _ = Verifier._candidate_layout(source, contract["roots"], suffix)
+                generated, _ = Verifier._append_module_audits(
+                    generated, contract["roots"] + contract["certificates"])
+            require(row["compiled_source_sha256"] == digest(generated.encode("utf-8")),
+                    "local STRICT_PASS compiled source fingerprint differs from reconstructed evidence")
+        if status in {"ROOT_MISSING", "CONTRACT_MISMATCH", "SEMANTIC_REVIEW_REQUIRED"}:
+            # A fine-grained classification requires the actual generated
+            # module layout, not a producer-supplied line range. Reconstruct
+            # from the candidate and current trusted contract and check its hash.
+            requested = row.get("requested_command")
+            require(isinstance(requested, list) and requested
+                    and all(isinstance(arg, str) for arg in requested)
+                    and requested[-1].replace("\\", "/").rsplit("/", 1)[-1] in {"Proof.lean", "proof.lean"},
+                    "precise failure classification requires the generated source path")
+            require(row.get("contract_sha256") == contract["checks"]["sha256"],
+                    "precise failure classification requires the current contract fingerprint")
+            suffix = asset(registry / row["benchmark_id"], contract["checks"]).decode("utf-8")
+            generated, layout = Verifier._candidate_layout(candidate.decode("utf-8"), contract["roots"], suffix)
+            generated, audit_lines = Verifier._append_module_audits(
+                generated, contract["roots"] + contract["certificates"])
+            require(row.get("compiled_source_sha256") == digest(generated.encode("utf-8")),
+                    "precise failure classification requires a matching generated source fingerprint")
+            require(observed["status"] == "COMPILE_FAILED" and not row.get("diagnostic_truncated", False)
+                    and Verifier._classify_candidate_failure(text, requested[-1], layout,
+                                                             audit_lines.values()) == status,
+                    "precise failure classification conflicts with the reconstructed diagnostic locations")
         require(status != "AUDIT_FAILED" or observed["status"] == "AUDIT_FAILED",
                 "AUDIT_FAILED conflicts with the audit status reconstructed from the log")
         require(observed["axioms"] == {k: sorted(set(v)) for k, v in axioms.items()}

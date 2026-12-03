@@ -8,7 +8,7 @@ from functools import lru_cache
 
 from . import __version__
 from .attribution import canonical_member
-from .db import FAILURE_CLASSES, NOTE_KINDS, touch_presence
+from .db import FAILURE_CLASSES, NOTE_KINDS, REPLAN_PROPOSAL_STATUSES, touch_presence
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
 from .service import ProofMeshService, authenticated_as
 
@@ -18,10 +18,11 @@ PROVER_TOOLS = {
     "get_model_tiers": "Read the Host math-capability catalog and optionally classify a model_id.",
     "post_note": "Share a task-wide mathematical hint, blocker or question. Planners and admins can broadcast guidance.",
     "list_notes": "Read chronological task notes, optionally filtered by kind, node and exclusive note ID cursor.",
+    "get_allowed_import_signatures": "Read public declaration names and types in registered task imports. Pass next_offset as offset to continue.",
     "list_failure_history": "Read retained task-scoped failure evidence across nodes and versions; reference only, never a vote.",
-    "list_open_nodes": "List claimable nodes in a task.",
-    "claim_next_node": "Lease the highest ranked open node across eligible tasks.",
-    "claim_node": "Lease an open node and fetch its standalone template, failure history and checkpoint.",
+    "list_open_nodes": "List open nodes in a task before model-specific claim checks.",
+    "claim_next_node": "Lease the highest ranked eligible open node. Tiers C and U can only fill holes from S/A/B submit_skeleton submissions.",
+    "claim_node": "Lease an open node and fetch its standalone template, failure history and checkpoint. Tiers C and U can only fill holes from S/A/B submit_skeleton submissions.",
     "verify_draft": "Check a proof term against the frozen signature and renew the lease. Drafts may use sorry.",
     "submit_proof": "Strictly check a complete proof term and commit a leaf.",
     "submit_skeleton": "Check a leased node’s skeleton and dispatch 1–8 named, closed have-holes (no free local variables) as async child nodes. Best for medium-granularity sub-lemmas (avoid splitting trivial 1–2 line tactics); set keep_hole to retain one hard hole immediately while chore holes run asynchronously.",
@@ -78,7 +79,7 @@ def tool_definition(name):
         elif key == "detail":
             schema["enum"] = ["summary", "full"]
         elif key == "status":
-            schema["enum"] = ["PENDING", "APPROVED", "REJECTED"]
+            schema["enum"] = list(REPLAN_PROPOSAL_STATUSES)
         elif key in ("imports", "allowed_imports", "task_ids", "exclude_task_ids", "tags", "required_tags", "co_planners"):
             schema = {"type": "array", "items": {"type": "string"}}
             if key == "imports" and name == "submit_skeleton":
@@ -117,6 +118,8 @@ def tool_definition(name):
             schema = {"type": ["string", "null"]}
         elif key == "kind":
             schema["enum"] = list(NOTE_KINDS)
+        elif key == "offset":
+            schema = {"type": "integer", "minimum": 0, "maximum": 2**63 - 1}
         elif key == "since_id":
             schema = {"type": "integer", "minimum": 0}
         elif name == "list_failure_history" and key in ("version", "before_id"):

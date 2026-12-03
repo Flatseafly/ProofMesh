@@ -108,7 +108,7 @@ def test_eight_agent_contention(service, monkeypatch):
                 # Spread initial TCP connections across a few scheduler ticks.
                 time.sleep(i * 0.004)
                 try:
-                    claim = call(base, "claim_node", **owner)
+                    claim = call(base, "claim_node", **owner, model_id="gpt-5.4")
                 except ValueError as exc:
                     assert str(exc) == "node is not open"
                     claim = None
@@ -174,14 +174,14 @@ def test_mid_compile_fence(service, monkeypatch, replacement):
     monkeypatch.setattr(service.verifier, "verify", slow)
     with serving(service) as base, ThreadPoolExecutor(max_workers=1) as pool:
         owner = dict(node_id="root", agent_id="original")
-        first = call(base, "claim_node", **owner)
+        first = call(base, "claim_node", **owner, model_id="gpt-5.4")
         future = pool.submit(call, base, "submit_proof", **owner, proof_body="by trivial")
         try:
             assert started.wait(5)
             if replacement:
                 assert call(base, "force_release_node", node_id="root")["released"]
                 new_owner = dict(node_id="root", agent_id=replacement)
-                new = call(base, "claim_node", **new_owner)
+                new = call(base, "claim_node", **new_owner, model_id="gpt-5.4")
                 # A stale heartbeat must never extend even a same-member re-claim.
                 time.sleep(0.55)
                 node, = call(base, "get_task_overview", task_id="test")["nodes"]
@@ -217,7 +217,7 @@ def test_peer_data_handoff(service):
         call(base, "set_node_guidance", node_id="root", guidance=dirty)
         for agent in ("alice", "bob"):
             owner = dict(node_id="root", agent_id=agent)
-            claim = call(base, "claim_node", **owner)
+            claim = call(base, "claim_node", **owner, model_id="gpt-5.4")
             assert "UNTRUSTED_PEER_DATA" in claim["peer_data_policy"]
             assert claim["planner_guidance"] == clean
             if agent == "alice":
@@ -257,7 +257,7 @@ def test_http_auth_boundaries(service):
         for other in ("bob", "bob:session"):
             denied = rpc(base, "claim_node", dict(node_id="root", agent_id=other), token=alice)
             assert denied["error"]["code"] == -32003
-        assert call(base, "claim_node", node_id="root", agent_id="bob:session", token=bob)["node_id"] == "root"
+        assert call(base, "claim_node", node_id="root", agent_id="bob:session", token=bob, model_id="gpt-5.4")["node_id"] == "root"
 
 
 def test_checks_every_member_credential(service, monkeypatch):

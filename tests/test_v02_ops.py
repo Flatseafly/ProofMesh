@@ -27,11 +27,11 @@ def children(*names):
 def test_replace_dead_subtree(svc, checked_failure):
     svc.create_task(MODULE, "True", task_id="toy", root_node_id="root",
                     child_specs=children("left", "right"), glue_proof="by exact left")
-    svc.claim_node("left", "one")
+    svc.claim_node("left", "one", model_id="gpt-5.4")
     svc.submit_refinement("left", "one", children("stuck", "leased"), "by exact stuck")
-    svc.claim_node("leased", "worker")
+    svc.claim_node("leased", "worker", model_id="gpt-5.4")
     for family in ("a", "b"):
-        svc.claim_node("stuck", family, family)
+        svc.claim_node("stuck", family, family, model_id="gpt-5.4")
         checked_failure(svc, "stuck")
         outcome = svc.report_failure("stuck", family, "STATEMENT_FALSE", "counterexample")
     assert outcome["status"] == "NEEDS_REPLAN"
@@ -52,7 +52,7 @@ def test_replace_dead_subtree(svc, checked_failure):
     with pytest.raises(ValueError):
         svc.replan_node("left")
     for name in ("newA", "newB"):
-        svc.claim_node(name, "worker")
+        svc.claim_node(name, "worker", model_id="gpt-5.4")
         assert svc.submit_proof(name, "worker", "by trivial")["ok"]
     merged = svc.get_merged_proof("toy")
     assert merged["status"] == "MERGED" and "stuck" not in merged["merged_source"]

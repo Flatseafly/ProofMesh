@@ -100,7 +100,7 @@ def test_full_http_churn_and_merge(tmp_path):
 def test_stdio_mcp(tmp_path):
     token = os.urandom(16).hex()
     messages = [rpc("initialize"), rpc("notifications/initialized", id=None), rpc("tools/list", id=2),
-                rpc("tools/call", {"name": "claim_node", "arguments": {"node_id": "sub_1", "agent_id": "stdio"}}, id=3)]
+                rpc("tools/call", {"name": "claim_node", "arguments": {"node_id": "sub_1", "agent_id": "stdio", "model_id": "gpt-5.4"}}, id=3)]
     with live(tmp_path, token) as (base, service):
         for mode in ("local", "remote"):
             args = ["--url", base + "/mcp", "--token", token] if mode == "remote" else [
@@ -346,7 +346,7 @@ def test_preflight_failure_preserves_merged_artifact(tmp_path, monkeypatch):
     try:
         svc = ProofMeshService(db, Verifier("mock"))
         svc.create_task(MODULE, "True", task_id="toy", root_node_id="root")
-        svc.claim_node("root", "prover")
+        svc.claim_node("root", "prover", model_id="gpt-5.4")
         svc.submit_proof("root", "prover", "by trivial")
         result = svc.run_preflight("toy")
         assert not result["ok"] and result["guard_ok"]

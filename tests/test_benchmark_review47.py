@@ -1224,3 +1224,113 @@ def test_module_scoped_instances_preserve_contract_environment(monkeypatch, body
     else:
         assert result["status"] == "GUARD_REJECTED" and not calls
         assert result["compiler_invoked"] is False
+
+
+@pytest.mark.parametrize('first, second', [(True, 1), (False, 0), (1, 1.0),
+                                          ({'nested': [True]}, {'nested': [1]})])
+def test_run_binding_distinguishes_json_types(tmp_path, first, second):
+    path = tmp_path / 'run'
+    binding = {'experiment': {'seed': first}, 'budget': {'attempts': 3}}
+    identity = benchmark.bind_run(path, binding)
+    assert benchmark.bind_run(path, {'budget': {'attempts': 3}, 'experiment': {'seed': first}}) == identity
+    with pytest.raises(ValueError, match='run identity changed'):
+        benchmark.bind_run(path, dict(binding, experiment={'seed': second}))
+    assert benchmark.run_state(path, 3)['reservations'] == 0
+    assert benchmark.bind_run(path, binding) == identity
+
+
+@pytest.mark.parametrize('origin', ['local_lean', 'historical_external'])
+@pytest.mark.parametrize('status, location, message', [
+    ('ROOT_MISSING', 'root', 'unknown identifier'),
+    ('CONTRACT_MISMATCH', 'contract', 'application type mismatch'),
+    ('SEMANTIC_REVIEW_REQUIRED', 'contract', 'unknown identifier'),
+])
+def test_precise_failure_reconstructed_from_candidate_and_contract(tmp_path, origin, status, location, message):
+    _, row = _reference_receipt()
+    folder, manifest, _ = benchmark.load(benchmark.REGISTRY, 'LONG-B')
+    contract = manifest['contract']
+    candidate = b'theorem root : True := True.intro\n'
+    suffix = (folder / contract['checks']['file']).read_text(encoding='utf-8')
+    generated, layout = Verifier._candidate_layout(candidate.decode(), contract['roots'], suffix)
+    generated, _ = Verifier._append_module_audits(generated, contract['roots'] + contract['certificates'])
+    src = '/tmp/Proof.lean'
+    root_start, contract_start, _ = layout
+    line = root_start if location == 'root' else contract_start
+    log = f'{src}:{line}:1: error: {message}\n'
+    (tmp_path / 'candidate.lean').write_bytes(candidate)
+    (tmp_path / 'lean.log').write_bytes(log.encode())
+    row.update(origin=origin, status=status, mathematical_target_passed=False, exit_code=1,
+               axioms={}, verified_parts=[], compiler_invoked=True, launcher_invoked=True,
+               verification_attempts=1, compiled_source_sha256=benchmark.digest(generated.encode()),
+               contract_sha256=contract['checks']['sha256'], requested_command=['lake', 'env', 'lean', src],
+               **benchmark.source_counts(candidate), **benchmark.diagnostic_counts(log),
+               candidate_sha256=benchmark.digest(candidate), log_sha256=benchmark.digest(log.encode()),
+               evidence_files={'candidate': 'candidate.lean', 'log': 'lean.log'})
+    assert benchmark.validate_record(row, benchmark.REGISTRY, tmp_path)['status'] == status
+    for field in ('requested_command', 'contract_sha256', 'compiled_source_sha256'):
+        incomplete = dict(row)
+        del incomplete[field]
+        with pytest.raises(ValueError, match='precise failure classification'):
+            benchmark.validate_record(incomplete, benchmark.REGISTRY, tmp_path)
+    for other in {'ROOT_MISSING', 'CONTRACT_MISMATCH', 'SEMANTIC_REVIEW_REQUIRED'} - {status}:
+        with pytest.raises(ValueError, match='reconstructed diagnostic locations'):
+            benchmark.validate_record(dict(row, status=other), benchmark.REGISTRY, tmp_path)
+    # Producer-provided line ranges do not determine attribution.
+    candidate_line = next(i for i, line in enumerate(generated.splitlines(), 1) if line.startswith('theorem root'))
+    log = f'{src}:{candidate_line}:1: error: type mismatch\n'
+    (tmp_path / 'lean.log').write_bytes(log.encode())
+    row.update(log_sha256=benchmark.digest(log.encode()), **benchmark.diagnostic_counts(log),
+               audit_command_lines={'forged': candidate_line})
+    with pytest.raises(ValueError, match='reconstructed diagnostic locations'):
+        benchmark.validate_record(row, benchmark.REGISTRY, tmp_path)
+    assert benchmark.validate_record(dict(row, status='COMPILE_FAILED'), benchmark.REGISTRY,
+                                     tmp_path)['status'] == 'COMPILE_FAILED'
+
+
+@pytest.mark.parametrize('origin', ['local_lean', 'historical_external'])
+@pytest.mark.parametrize('status', ['COMPILE_FAILED', 'ROOT_MISSING', 'CONTRACT_MISMATCH', 'SEMANTIC_REVIEW_REQUIRED'])
+def test_compile_failure_rejects_timeout_and_termination_exit_codes(origin, status):
+    _, row = _reference_receipt()
+    row.update(origin=origin, status=status, mathematical_target_passed=False, axioms={}, verified_parts=[])
+    for code in (124, 137, 143):
+        with pytest.raises(ValueError, match='timeout or termination exit code'):
+            benchmark.validate_record(dict(row, exit_code=code), benchmark.REGISTRY, None)
+    assert benchmark.validate_record(dict(row, exit_code=1), benchmark.REGISTRY, None)['status'] == status
+
+
+@pytest.mark.parametrize('reference', [False, True])
+def test_local_strict_pass_evidence_reconstructs_compiled_source(tmp_path, reference):
+    folder, manifest, _ = benchmark.load(benchmark.REGISTRY, 'LONG-B')
+    contract = manifest['contract']
+    # Use a synthetic pinned reference, never the private mathematical proof.
+    candidate = b'theorem root : True := True.intro\n'
+    registry = tmp_path / 'registry'
+    task = registry / 'LONG-B'
+    task.mkdir(parents=True)
+    for spec in (manifest['task'], contract['checks']):
+        (task / spec['file']).write_bytes((folder / spec['file']).read_bytes())
+    if reference:
+        manifest['reference']['sha256'] = benchmark.digest(candidate)
+    benchmark.write_json(task / 'benchmark.json', manifest)
+    suffix = (task / contract['checks']['file']).read_bytes().decode()
+    if reference:
+        names = contract['reference_audits'] + contract['certificates']
+        generated, _ = Verifier._append_module_audits(
+            Verifier._reference_source(candidate.decode(), suffix), contract['certificates'])
+    else:
+        names = contract['roots'] + contract['certificates']
+        generated, _ = Verifier._candidate_layout(candidate.decode(), contract['roots'], suffix)
+        generated, _ = Verifier._append_module_audits(generated, names)
+    log = ''.join(f"'{name}' does not depend on any axioms\n" for name in names)
+    (tmp_path / 'candidate.lean').write_bytes(candidate)
+    (tmp_path / 'lean.log').write_bytes(log.encode())
+    _, row = _reference_receipt()
+    row.update(candidate_sha256=benchmark.digest(candidate), log_sha256=benchmark.digest(log.encode()),
+               compiled_source_sha256=benchmark.digest(generated.encode()),
+               axioms={name: [] for name in names},
+               **benchmark.source_counts(candidate), **benchmark.diagnostic_counts(log),
+               evidence_files={'candidate': 'candidate.lean', 'log': 'lean.log'})
+    checked = benchmark.validate_record(row, registry, tmp_path)
+    assert checked['evidence_level'] == 'files_checked' and not checked['mathematical_success_certified']
+    with pytest.raises(ValueError, match='compiled source fingerprint differs'):
+        benchmark.validate_record(dict(row, compiled_source_sha256='f' * 64), registry, tmp_path)

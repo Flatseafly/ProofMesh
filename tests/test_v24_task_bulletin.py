@@ -80,8 +80,8 @@ def test_mcp_bulletin_crosses_siblings_and_paginates(service, monkeypatch):
                        limit=3, kind="proof_idea", node_id="tree0")) == notes[3:8:2]
         assert unpack_notes(success(base, keys["bob"], "list_notes", task_id="tree", kind="question", limit=2)) == notes[18:21:2]
         assert success(base, keys["bob"], "list_notes", task_id="tree", since_id=foreign["note_id"])["notes"] == []
-        direct = success(base, keys["bob"], "claim_node", agent_id="bob", node_id="tree1")
-        auto = success(base, keys["bob"], "claim_next_node", agent_id="bob:next", task_ids=["tree"])
+        direct = success(base, keys["bob"], "claim_node", agent_id="bob", node_id="tree1", model_id="gpt-5.4")
+        auto = success(base, keys["bob"], "claim_next_node", agent_id="bob:next", task_ids=["tree"], model_id="gpt-5.4")
         assert auto["node_id"] == "tree0"
         for claim in (direct, auto):
             assert claim["task_id"] == "tree"

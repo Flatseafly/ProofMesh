@@ -316,7 +316,7 @@ def test_multileaf_delivery_retries_and_never_attaches_a_stale_certificate(pool,
                                     child_specs=children("left", "right"), glue_proof="by exact left")
 
         def submit(node):
-            service.claim_node(node, "prover")
+            service.claim_node(node, "prover", model_id="gpt-5.4")
             assert run_check(lambda: service.submit_proof(node, "prover", "by trivial"))["ok"]
 
         run_check(create)

@@ -600,6 +600,8 @@ def main(argv=None):
     parser.add_argument("--initial-activity-ttl", type=int, help="Seconds allowed for first lease activity (default 600)")
     parser.add_argument("--max-active-leases-per-member", type=int, help="Concurrent leases per authenticated member (default 4)")
     parser.add_argument("--verifier-mode", choices=("local", "remote"), default=os.getenv("PROOFMESH_VERIFIER_MODE", "local"))
+    parser.add_argument("--import-signature-index", default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"),
+                        help="offline JSON index of public Lean signatures for registered extension modules")
     parser.add_argument("--verifier-admission-policy", default=os.getenv("PROOFMESH_VERIFIER_ADMISSION_POLICY"),
                         help="JSON policy for team verifier admission in remote Lean mode")
     parser.add_argument("--job-lease-ttl", type=int, default=60)
@@ -668,7 +670,7 @@ def main(argv=None):
                                 goldbach_repo=paths["goldbach_repo"], **timeouts)
         service = ProofMeshService(db, verifier, tier_overrides=overrides,
                                    max_active_leases_per_member=args.max_active_leases_per_member,
-                                   enable_metacognition=args.metacognition)
+                                   enable_metacognition=args.metacognition, import_signature_index=args.import_signature_index)
         with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens, args.public_dashboard,
                                  args.public_live_cache_seconds, args.allow_agent_approve_replan,
                                  trust_proxy_hops=args.trust_proxy_hops, admin_settings_file=args.admin_settings_file) as server:

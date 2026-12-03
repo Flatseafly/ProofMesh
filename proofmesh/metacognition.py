@@ -13,12 +13,11 @@ import re
 import time
 from collections import Counter
 
-from .model_tiers import classify_model
+from .model_tiers import TIER_RANKS, classify_model
 
 STUCK_CLASSES = frozenset({"LOCAL_STUCK", "TACTIC_TIMEOUT", "OOM_BLOWUP"})
 SEVERITIES = ("info", "warn", "high")
 SEVERITY_RANK = {name: index for index, name in enumerate(SEVERITIES)}
-TIER_RANK = {"S": 4, "A": 3, "B": 2, "C": 1, "U": 0}
 ACTIVE_STATUSES = ("OPEN", "LEASED", "NEEDS_REPLAN")
 CLOSED_STATUSES = ("VERIFIED", "DECOMPOSED", "PRUNED")
 
@@ -118,7 +117,7 @@ def build_report(conn, task_id, now=None, detail="summary", tier_overrides=None)
                 signals.append(_signal("HIGH_CHURN", "warn", f"已重拆 {node['replan_count']} 次",
                                        "停止继续重拆；向上归并或交给人"))
             if (prediction["expected_tier"] and node["min_tier"]
-                    and TIER_RANK[prediction["expected_tier"]] < TIER_RANK[node["min_tier"]]):
+                    and TIER_RANKS[prediction["expected_tier"]] < TIER_RANKS[node["min_tier"]]):
                 signals.append(_signal("TIER_MISMATCH", "info",
                                        f"预测档位 {prediction['expected_tier']} 低于 min_tier {node['min_tier']}",
                                        "对齐预测与 min_tier（set_node_routing）"))

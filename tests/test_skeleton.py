@@ -155,7 +155,7 @@ def test_reclaimed_lease_discards_inflight_glue(tmp_path, monkeypatch):
 
         def reclaim_and_verify(*args, **kwargs):
             service.force_release_node("root")
-            service.claim_node("root", "strong")
+            service.claim_node("root", "strong", model_id="gpt-5.4")
             return verify(*args, **kwargs)
 
         monkeypatch.setattr(service.verifier, "verify", reclaim_and_verify)
@@ -194,6 +194,32 @@ def test_real_lean_closed_holes_merge_and_axioms(real_service):
     assert audit.compiler_checked and audit.ok, audit.diagnostic
 
 
+@pytest.mark.parametrize(("model", "tier"), [("deepseek-flash", "C"), ("unknown", "U")])
+def test_real_lean_replan_only_dispatches_retained_skeleton_hole(real_service, model, tier):
+    service = real_service
+    start(service)
+    receipt = service.submit_skeleton("root", "strong", SKELETON, lease_epoch=1, submission_id="split")
+    assert receipt["ok"] and receipt["compiler_checked"]
+    hole = receipt["holes"][0]["node_id"]
+    service.replan_node("root", keep_children=[hole],
+                        child_specs=[dict(node_id="extra", statement="(1 : Nat) = 1", difficulty="chore")],
+                        glue_proof=f"by exact ⟨{hole}, extra⟩")
+    service.set_node_routing(hole, min_tier="B")
+    with pytest.raises(PermissionError, match="node requires model tier >= B"):
+        service.claim_node(hole, "worker", model_id=model)
+    service.set_node_routing(hole, min_tier="C")
+
+    queue = service.get_dispatch_queue(model_id=model)
+    assert [node["node_id"] for node in queue["queue"]] == [hole]
+    assert queue["blocked_by_skeleton_scope"] == 1 and queue["blocked_by_min_tier"] == 0
+    with pytest.raises(PermissionError, match=f"tier {tier} may only claim holes"):
+        service.claim_node("extra", "worker", model_id=model)
+    claim = service.claim_next_node("worker", model_id=model)
+    assert (claim["node_id"], claim["model_tier"]) == (hole, tier)
+    blocked = service.claim_next_node("peer", model_id=model)
+    assert not blocked["dispatched"] and blocked["blocked_by_skeleton_scope"] == 1
+
+
 def test_real_lean_free_variable_rejected_atomically(real_service):
     service = real_service
     start(service, "∀ n : Nat, n = n")
@@ -215,7 +241,7 @@ def exercise_async_pipeline(service):
         dict(node_id="downstream", statement=GOAL, difficulty="hard", depends_on=["upstream"]),
     ], glue_proof="by exact downstream")
     frontier = dict(model_id="gpt-6.2-astra", model_family="gpt", harness="codex", harness_version="1.2")
-    before = {r["node_id"]: r for r in service.get_dispatch_queue()["queue"]}
+    before = {r["node_id"]: r for r in service.get_dispatch_queue(model_id=frontier["model_id"])["queue"]}
     assert not before["downstream"]["deps_ready"]
     parent = service.claim_next_node("strong", **frontier)
     assert parent["node_id"] == "upstream"
@@ -285,7 +311,7 @@ def test_keep_hole_replaces_authenticated_lease_at_quota(tmp_path):
             assert kept["node_id"] == result["kept_claim"]["node_id"] and kept["min_tier"] == "A"
             assert other["status"] == "OPEN" and other["difficulty"] == "normal"
             with pytest.raises(ValueError, match="active lease limit"):
-                service.claim_node(other["node_id"], "strong:another")
+                service.claim_node(other["node_id"], "strong:another", model_id="gpt-5.4")
         with db.transaction(write=False) as conn:
             sessions = conn.execute("SELECT node_id,outcome FROM contribution_sessions ORDER BY session_id")
             assert [tuple(row) for row in sessions] == [("root", "DECOMPOSED"), (kept["node_id"], "ACTIVE")]
@@ -315,12 +341,12 @@ def test_chore_escalation_is_versioned_and_replan_wins(tmp_path, checked_failure
         service = ProofMeshService(db, Verifier("mock"))
         service.create_task(MODULE, "True", task_id="toy", root_node_id="root")
         service.set_node_routing("root", difficulty="chore")
-        service.claim_node("root", "flash", model_id="deepseek-v4.1-flash")
-        service.report_failure("root", "flash", "OOM_BLOWUP", "first version")
+        service.claim_node("root", "standard", model_id="qwen4-max")
+        service.report_failure("root", "standard", "OOM_BLOWUP", "first version")
         service.replan_node("root")
         for kind in ("HYPOTHESIS_WEAK", "LOCAL_STUCK"):
-            service.claim_node("root", "flash", model_id="deepseek-v4.1-flash")
-            assert not service.report_failure("root", "flash", kind, kind)["escalated"]
+            service.claim_node("root", "standard", model_id="qwen4-max")
+            assert not service.report_failure("root", "standard", kind, kind)["escalated"]
         service.claim_node("root", "peer", model_id="gemini-4-neon")
         checked_failure(service, "root")
         result = service.report_failure("root", "peer", "TACTIC_TIMEOUT", "second stuck lease")
@@ -333,7 +359,7 @@ def test_delayed_submission_cannot_consume_reacquired_lease(tmp_path, monkeypatc
         service = ProofMeshService(db, Verifier("mock"))
         start(service)
         service.force_release_node("root")
-        new = service.claim_node("root", "strong")
+        new = service.claim_node("root", "strong", model_id="gpt-5.4")
         monkeypatch.setattr(service.verifier, "verify", lambda *a, **kw: pytest.fail("stale request compiled"))
         request = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="submit_skeleton",
                        arguments=dict(node_id="root", agent_id="strong", lease_epoch=1, submission_id="sample", skeleton_proof=SKELETON)))
@@ -359,7 +385,7 @@ def test_tier_change_during_compile(tmp_path, monkeypatch, fallback):
 
         monkeypatch.setattr(service.verifier, "verify", reroute)
         with authenticated_as("prover", "weak"):
-            claim = service.claim_node("root", "weak", model_id="deepseek-v4.1-flash")
+            claim = service.claim_node("root", "weak", model_id="qwen4-max")
             args = dict(lease_epoch=claim["lease_epoch"], submission_id="sample", keep_hole="rightSide", keep_fallback=fallback)
             if fallback == "rollback":
                 with pytest.raises(PermissionError, match="KEEP_TIER_CHANGED"):
@@ -404,7 +430,7 @@ def test_real_lean_hole_identifier_and_nested_have(real_service):
     assert [h["hole_name"] for h in result["holes"]] == ["left?_eq", "right!_eq"]
     for hole in result["holes"]:
         node = hole["node_id"]
-        real_service.claim_node(node, "peer")
+        real_service.claim_node(node, "peer", model_id="gpt-5.4")
         assert real_service.submit_proof(node, "peer", "by trivial")["ok"]
     merged = real_service.get_merged_proof("toy")
     assert merged["status"] == "MERGED"
@@ -420,7 +446,7 @@ def test_receipt_survives_restart_and_never_recreates_kept_lease(tmp_path, monke
         start(service)
         original = service.submit_skeleton(**args)
         kept = original["kept_claim"]
-        service.claim_node(original["holes"][0]["node_id"], "other")
+        service.claim_node(original["holes"][0]["node_id"], "other", model_id="gpt-5.4")
     with closing(ProofMeshDB(path)) as db:
         service = ProofMeshService(db, Verifier("mock"))
         monkeypatch.setattr(service.verifier, "verify", lambda *a, **kw: pytest.fail("replay compiled"))
@@ -437,7 +463,7 @@ def test_receipt_survives_restart_and_never_recreates_kept_lease(tmp_path, monke
                 service.submit_skeleton(**dict(args, keep_hole=None))
             service.save_checkpoint(kept["node_id"], "strong", release=True)
             assert service.submit_skeleton(**args)["keep_status"] == "OPEN"
-            service.claim_node(kept["node_id"], "strong")
+            service.claim_node(kept["node_id"], "strong", model_id="gpt-5.4")
             replay = service.submit_skeleton(**args)
             assert replay["keep_status"] == "LEASED" and replay["kept_claim"] is None
         with db.transaction(write=False) as conn:
@@ -476,9 +502,9 @@ def test_real_lean_selected_parent_dependency_survives_merge(real_service):
         dict(node_id="upstream", statement=upstream),
         dict(node_id="parent", statement=goal, depends_on=["upstream"]),
     ], glue_proof="by exact parent")
-    service.claim_node("upstream", "peer")
+    service.claim_node("upstream", "peer", model_id="gpt-5.4")
     assert service.submit_proof("upstream", "peer", "by intro n; rfl")["ok"]
-    parent = service.claim_node("parent", "strong")
+    parent = service.claim_node("parent", "strong", model_id="gpt-5.4")
     args = dict(node_id="parent", agent_id="strong", lease_epoch=parent["lease_epoch"], submission_id="split",
                 skeleton_proof=f"by\n  have h : {upstream} := sorry\n  have t : True := sorry\n  exact ⟨h, t⟩",
                 keep_hole="h", hole_dependencies={"h": ["upstream"]})
@@ -490,7 +516,7 @@ def test_real_lean_selected_parent_dependency_survives_merge(real_service):
     with pytest.raises(ValueError, match="SUBMISSION_CONFLICT"):
         service.submit_skeleton(**dict(args, hole_dependencies={"t": ["upstream"]}))
     assert service.submit_proof(kept["node_id"], "strong", "by exact upstream")["ok"]
-    sibling = service.claim_next_node("peer")
+    sibling = service.claim_next_node("peer", model_id="gpt-5.4")
     assert sibling["depends_on"] == []
     assert "upstream" not in sibling["signature"]
     unavailable = service.verify_draft(sibling["node_id"], "peer", "by exact upstream")
@@ -512,7 +538,7 @@ def test_invalid_hole_dependencies_leave_parent_leased(tmp_path, mapping, monkey
         service.create_task(MODULE, "True ∧ True", task_id="toy", root_node_id="root", child_specs=[
             dict(node_id="unrelated", statement="True"), dict(node_id="parent", statement="True ∧ True"),
         ], glue_proof="by exact parent")
-        claim = service.claim_node("parent", "strong")
+        claim = service.claim_node("parent", "strong", model_id="gpt-5.4")
         monkeypatch.setattr(service.verifier, "verify", lambda *a, **kw: pytest.fail("invalid dependency compiled"))
         with pytest.raises(ValueError, match="hole_dependencies|depends_on"):
             service.submit_skeleton("parent", "strong", ONE, lease_epoch=claim["lease_epoch"],

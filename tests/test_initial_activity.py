@@ -28,7 +28,7 @@ def test_initial_deadline_is_binding_before_sweep(board, monkeypatch, activity):
     service, db = board
     now = 1000
     monkeypatch.setattr("time.time", lambda: now)
-    assert service.claim_node("root", "member")["lease_expires_at"] == 1010
+    assert service.claim_node("root", "member", model_id="gpt-5.4")["lease_expires_at"] == 1010
     now = 1009
     if activity == "renew":
         assert service.renew_lease("root", "member")["lease_expires_at"] == 1010
@@ -43,14 +43,14 @@ def test_initial_deadline_is_binding_before_sweep(board, monkeypatch, activity):
         service.save_checkpoint("root", "member", note="late")
     assert db.reclaim_expired_leases() == 1
     assert outcomes(db) == ["EXPIRED_INITIAL_INACTIVITY"]
-    assert service.claim_node("root", "member")["lease_epoch"] == 2
+    assert service.claim_node("root", "member", model_id="gpt-5.4")["lease_epoch"] == 2
 
 
 def test_checkpoint_and_replay_across_epochs(board, monkeypatch):
     service, db = board
     now = 1000
     monkeypatch.setattr("time.time", lambda: now)
-    service.claim_node("root", "member")
+    service.claim_node("root", "member", model_id="gpt-5.4")
     now += 9
     service.save_checkpoint("root", "member", note="use induction")
     now += 1
@@ -58,10 +58,10 @@ def test_checkpoint_and_replay_across_epochs(board, monkeypatch):
     assert service.renew_lease("root", "member")["lease_expires_at"] == now + 120
     now += 120
     assert db.reclaim_expired_leases() == 1
-    assert service.claim_node("root", "member")["draft_checkpoint"]
+    assert service.claim_node("root", "member", model_id="gpt-5.4")["draft_checkpoint"]
     request = dict(note="handoff", release=True, lease_epoch=2, submission_id="handoff")
     response = service.save_checkpoint("root", "member", **request)
-    assert service.claim_node("root", "member")["lease_epoch"] == 3
+    assert service.claim_node("root", "member", model_id="gpt-5.4")["lease_epoch"] == 3
     assert service.save_checkpoint("root", "member", **request) == response
     now += 10
     assert db.reclaim_expired_leases() == 1
@@ -74,7 +74,7 @@ def test_earlier_budget_or_rolling_deadline(board, monkeypatch):
     monkeypatch.setattr("time.time", lambda: now)
     service.db.initial_activity_ttl = 300
     for limits, duration in [({"available_minutes": 1}, 60), ({}, 120)]:
-        assert service.claim_node("root", "member", **limits)["lease_expires_at"] == now + duration
+        assert service.claim_node("root", "member", model_id="gpt-5.4", **limits)["lease_expires_at"] == now + duration
         now += duration
         assert db.reclaim_expired_leases() == 1
     assert outcomes(db) == ["EXPIRED", "EXPIRED"]
@@ -86,7 +86,7 @@ def test_wal_compile_crosses_initial_deadline(board, monkeypatch, expire_during_
     assert db.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     now = 1000
     monkeypatch.setattr("time.time", lambda: now)
-    service.claim_node("root", "member")
+    service.claim_node("root", "member", model_id="gpt-5.4")
     started, finish = threading.Event(), threading.Event()
     verify = service.verifier.verify
 
@@ -106,7 +106,7 @@ def test_wal_compile_crosses_initial_deadline(board, monkeypatch, expire_during_
             if expire_during_compile:
                 now += 120
                 assert db.reclaim_expired_leases() == 1
-                assert service.claim_node("root", "member")["lease_epoch"] == 2
+                assert service.claim_node("root", "member", model_id="gpt-5.4")["lease_epoch"] == 2
         finally:
             finish.set()
         if expire_during_compile:
@@ -124,7 +124,7 @@ def test_wal_reaper_wins_before_first_checkpoint(board, monkeypatch):
     service, db = board
     now = 1000
     monkeypatch.setattr("time.time", lambda: now)
-    service.claim_node("root", "member")
+    service.claim_node("root", "member", model_id="gpt-5.4")
     reaping, saving = threading.Event(), threading.Event()
 
     def trace_reaper(statement):

@@ -21,6 +21,23 @@ FAILURE_CLASSES = (
 
 NOTE_KINDS = ("mathlib_tip", "proof_idea", "blocker", "question", "planner_broadcast")
 
+REPLAN_PROPOSAL_STATUSES = ("PENDING", "APPROVED", "REJECTED", "SUPERSEDED")
+REPLAN_PROPOSALS_TABLE = f"""
+CREATE TABLE IF NOT EXISTS replan_proposals (
+    proposal_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    target_node_id TEXT NOT NULL REFERENCES nodes(node_id), proposer_member TEXT NOT NULL,
+    proposer_model_id TEXT NOT NULL DEFAULT 'unknown', proposer_model_family TEXT NOT NULL DEFAULT 'unknown',
+    proposer_harness TEXT NOT NULL DEFAULT 'unknown', proposer_tier TEXT NOT NULL DEFAULT 'U',
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN {REPLAN_PROPOSAL_STATUSES}),
+    keep_children TEXT NOT NULL DEFAULT '[]', child_specs TEXT NOT NULL, glue_proof TEXT NOT NULL,
+    glue_helpers TEXT NOT NULL DEFAULT '', rationale TEXT NOT NULL, target_version INTEGER NOT NULL,
+    reviewed_by TEXT, review_note TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, reviewed_at REAL
+);
+"""
+REPLAN_PROPOSALS_INDEX = """
+CREATE INDEX IF NOT EXISTS replan_proposals_task ON replan_proposals(task_id,status,created_at DESC);
+"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS invite_codes (
     invite_id TEXT PRIMARY KEY, code_hash TEXT NOT NULL UNIQUE, code_hint TEXT NOT NULL,
@@ -84,17 +101,7 @@ CREATE TABLE IF NOT EXISTS submission_receipts (
 );
 CREATE TABLE IF NOT EXISTS proposal_attempts (member_key TEXT NOT NULL, created_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS proposal_attempts_time ON proposal_attempts(created_at);
-CREATE TABLE IF NOT EXISTS replan_proposals (
-    proposal_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(task_id),
-    target_node_id TEXT NOT NULL REFERENCES nodes(node_id), proposer_member TEXT NOT NULL,
-    proposer_model_id TEXT NOT NULL DEFAULT 'unknown', proposer_model_family TEXT NOT NULL DEFAULT 'unknown',
-    proposer_harness TEXT NOT NULL DEFAULT 'unknown', proposer_tier TEXT NOT NULL DEFAULT 'U',
-    status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING','APPROVED','REJECTED')),
-    keep_children TEXT NOT NULL DEFAULT '[]', child_specs TEXT NOT NULL, glue_proof TEXT NOT NULL,
-    glue_helpers TEXT NOT NULL DEFAULT '', rationale TEXT NOT NULL, target_version INTEGER NOT NULL,
-    reviewed_by TEXT, review_note TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, reviewed_at REAL
-);
-CREATE INDEX IF NOT EXISTS replan_proposals_task ON replan_proposals(task_id,status,created_at DESC);
+""" + REPLAN_PROPOSALS_TABLE + REPLAN_PROPOSALS_INDEX + """
 CREATE TABLE IF NOT EXISTS negative_cache (
     id INTEGER PRIMARY KEY, node_id TEXT NOT NULL REFERENCES nodes, version INTEGER NOT NULL,
     failure_class TEXT NOT NULL, strategy_fingerprint TEXT NOT NULL, tried_approach TEXT NOT NULL,
@@ -216,6 +223,21 @@ def expire_certificate_jobs(conn, now):
         ))""", (now, now)).rowcount
 
 
+def migrate_replan_proposals(conn):
+    schema = conn.execute("SELECT sql FROM sqlite_master WHERE name='replan_proposals'").fetchone()[0]
+    if "'SUPERSEDED'" in schema:
+        return
+    conn.execute("ALTER TABLE replan_proposals RENAME TO replan_proposals_legacy")
+    conn.execute(REPLAN_PROPOSALS_TABLE)
+    conn.execute("INSERT INTO replan_proposals SELECT * FROM replan_proposals_legacy ORDER BY rowid")
+    conn.execute("DROP TABLE replan_proposals_legacy")
+    conn.execute(REPLAN_PROPOSALS_INDEX)
+    conn.execute("""UPDATE replan_proposals SET status='SUPERSEDED'
+        WHERE status='PENDING' AND EXISTS (
+            SELECT 1 FROM nodes WHERE nodes.node_id=replan_proposals.target_node_id
+            AND (nodes.version!=replan_proposals.target_version OR nodes.status='PRUNED'))""")
+
+
 class ProofMeshDB:
     def __init__(self, path="proofmesh.sqlite3", lease_ttl=None, *, initial_activity_ttl=None):
         self.lease_ttl = int(os.environ.get("PROOFMESH_LEASE_TTL", 1500) if lease_ttl is None else lease_ttl)
@@ -231,6 +253,7 @@ class ProofMeshDB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
         with self.transaction() as conn:
+            migrate_replan_proposals(conn)
             worker_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verifier_workers)")}
             if "worker_version" not in worker_columns:
                 conn.execute("ALTER TABLE verifier_workers ADD COLUMN worker_version TEXT NOT NULL DEFAULT 'unknown'")

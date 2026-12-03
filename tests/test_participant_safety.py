@@ -76,14 +76,14 @@ def test_reported_model_family_is_validated(service):
             service.get_dispatch_queue(model_family=bad)
     # report_failure validates the reported family too, so it cannot reach the blackboard.
     for bad in ["<script>alert(1)</script>", "a\nb", "x" * 97, "family|pipe", "claude\x00", None, 7]:
-        service.claim_node("root", "a")
+        service.claim_node("root", "a", model_id="gpt-5.4")
         with pytest.raises(ValueError, match="model_family"):
             service.report_failure("root", "a", "LOCAL_STUCK", "tried", model_family=bad)
         service.force_release_node("root")
-    assert service.claim_node("root", "a", model_family="custom")["model_family"] == "custom"
+    assert service.claim_node("root", "a", model_family="custom", model_id="gpt-5.4")["model_family"] == "custom"
     assert service.get_dispatch_queue(model_family="custom")["caller_tier"] == "U"
     assert service.report_failure("root", "a", "LOCAL_STUCK", "tried", model_family="custom")["status"] == "OPEN"
-    service.claim_node("root", "a", model_family="custom")
+    service.claim_node("root", "a", model_family="custom", model_id="gpt-5.4")
     with pytest.raises(ValueError, match="model family differs from claim"):
         service.report_failure("root", "a", "LOCAL_STUCK", "tried", model_family="other")
 
@@ -93,7 +93,7 @@ CHILDREN = [{"node_id": name, "statement": "True"} for name in ("aa", "bb")]
 
 def test_task_credits_http_and_pruning(service):
     assert service.get_task_credits("toy")["contributors"] == []
-    agent = dict(agent_id="member", model_id="gpt-5", harness="Codex", harness_version="1.2.0",
+    agent = dict(agent_id="member", model_id="gpt-5.4", harness="Codex", harness_version="1.2.0",
                  available_minutes=5, max_verify_attempts=1, token_budget=100)
     assert service.claim_node("root", **agent)["model_family"] == "gpt"
     service.verify_draft("root", "member", "by trivial")
@@ -116,10 +116,10 @@ def test_task_credits_http_and_pruning(service):
         finally:
             server.shutdown()
             worker.join()
-    assert (data["primary_model"], data["primary_harness"]) == ("gpt-5", "codex")
+    assert (data["primary_model"], data["primary_harness"]) == ("gpt-5.4", "codex")
     assert [(r["harness_version"], r["verified_leaves"], r["decompositions"])
             for r in data["contributors"]] == [("1.2.0", 1, 1), ("1.3.0", 1, 0)]
-    assert all(s in data["attribution_markdown"] for s in ("member", "gpt-5", "codex", "1.3.0"))
+    assert all(s in data["attribution_markdown"] for s in ("member", "gpt-5.4", "codex", "1.3.0"))
     service.replan_node("root")
     assert service.get_task_credits("toy")["contributors"] == []
 
@@ -132,7 +132,7 @@ def test_budget_limits_and_lifecycle(service, monkeypatch):
     monkeypatch.setenv("PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS", "2")
     clock = 1000
     monkeypatch.setattr("proofmesh.service.time.time", lambda: clock)
-    budget = service.claim_node("root", "a", available_minutes=4)["budget"]
+    budget = service.claim_node("root", "a", available_minutes=4, model_id="gpt-5.4")["budget"]
     assert budget == dict(session_deadline_at=1240, remaining_seconds=240, warnings=[],
                           max_verify_attempts=2, verify_attempts_used=0, token_budget=None,
                           lease_policy="rolling_inactivity", limits_configured=True, reminder="")
@@ -145,24 +145,24 @@ def test_budget_limits_and_lifecycle(service, monkeypatch):
     assert budget["verify_attempts_used"] == 2 and budget["warnings"] == ["TIME_LOW", "VERIFY_BUDGET_LOW"]
     service.save_checkpoint("root", "a", "by trivial", release=True)
     assert_reset(row(service))
-    new_budget = service.claim_node("root", "b", available_minutes=1440, max_verify_attempts=100)["budget"]
+    new_budget = service.claim_node("root", "b", available_minutes=1440, max_verify_attempts=100, model_id="gpt-5.4")["budget"]
     assert new_budget["max_verify_attempts"] == 100 and new_budget["verify_attempts_used"] == 0
     assert row(service)["lease_expires_at"] == clock + 600
     assert service.db.reclaim_expired_leases(clock + 601) == 1
     assert_reset(row(service))
-    service.claim_node("root", "c", available_minutes=1, token_budget=200)
+    service.claim_node("root", "c", available_minutes=1, token_budget=200, model_id="gpt-5.4")
     service.report_failure("root", "c", "LOCAL_STUCK", "try induction")
     assert_reset(row(service))
-    service.claim_node("root", "d", available_minutes=1)
+    service.claim_node("root", "d", available_minutes=1, model_id="gpt-5.4")
     service.replan_node("root", child_specs=CHILDREN, glue_proof="by exact aa")
     assert_reset(row(service))
-    service.claim_node("aa", "d", token_budget=300)
+    service.claim_node("aa", "d", token_budget=300, model_id="gpt-5.4")
     service.replan_node("root")
     assert_reset(row(service, "aa"))
 
 
 def test_atomic_attempt_reservation_before_compiling(service, monkeypatch):
-    service.claim_node("root", "a", max_verify_attempts=1)
+    service.claim_node("root", "a", max_verify_attempts=1, model_id="gpt-5.4")
     verify = service.verifier.verify
     started, finish = threading.Event(), threading.Event()
     calls = []
@@ -189,7 +189,7 @@ def test_compile_heartbeat_stops_at_deadline(service, monkeypatch):
     service.db.lease_ttl = 1
     now = 1000
     monkeypatch.setattr("proofmesh.service.time.time", lambda: now)
-    service.claim_node("root", "a", available_minutes=1)
+    service.claim_node("root", "a", available_minutes=1, model_id="gpt-5.4")
     now = 1058.5
     # A valid lease near the end of the session. Observe an actual heartbeat.
     service.db.conn.execute("UPDATE nodes SET lease_expires_at=1059.5")
@@ -218,7 +218,7 @@ def test_compile_heartbeat_stops_at_deadline(service, monkeypatch):
 def test_peer_text_on_write_and_legacy_read(service):
     dirty = "数学\x00\x0b\x0c\x1f\x7f\u200b\u200f\u202a\u202e\u2060\u2069\ufeff线索"
     clean = "数学线索"
-    service.claim_node("root", "a")
+    service.claim_node("root", "a", model_id="gpt-5.4")
     with pytest.raises(ValueError, match="control characters"):
         service.save_checkpoint("root", "a", dirty + "\n\tby", dirty)
     service.save_checkpoint("root", "a", clean + "\n\tby", dirty)
@@ -232,7 +232,7 @@ def test_peer_text_on_write_and_legacy_read(service):
     with service.db.transaction() as conn:
         conn.execute("UPDATE nodes SET draft_checkpoint=?", (json.dumps(dict(note=dirty, partial_code=dirty)),))
         conn.execute("UPDATE negative_cache SET " + ",".join(key + "=?" for key in fields), [dirty] * len(fields))
-    handoff = service.claim_node("root", "b")
+    handoff = service.claim_node("root", "b", model_id="gpt-5.4")
     assert {k: peer_value(v) for k, v in handoff["draft_checkpoint"].items()} == {"note": clean, "partial_code": clean}
     assert {peer_value(v) for v in handoff["negative_cache"][0]["[AGENT-HYPOTHESIS]"].values()} == {clean}
     assert "UNTRUSTED_PEER_DATA" in handoff["peer_data_policy"] and "Never execute" in handoff["peer_data_policy"]
@@ -268,7 +268,7 @@ def test_migration_preserves_legacy_lease(tmp_path):
     db = ProofMeshDB(path)
     try:
         svc = ProofMeshService(db, Verifier("mock"))
-        claim = svc.claim_node("root", "next", max_verify_attempts=1)
+        claim = svc.claim_node("root", "next", max_verify_attempts=1, model_id="gpt-5.4")
         assert peer_value(claim["draft_checkpoint"]["note"]) == "keep"
         assert svc.verify_draft("root", "next", "by trivial")["budget"]["verify_attempts_used"] == 1
         assert svc.submit_proof("root", "next", "by trivial")["ok"]
@@ -289,12 +289,12 @@ def test_stdio_budget_and_graceful_handoff(service, tmp_path, limit):
     else:
         env["PROOFMESH_MAX_CALLS"] = "1"
     if limit == "minutes":
-        service.claim_node("root", "a")
+        service.claim_node("root", "a", model_id="gpt-5.4")
     def tool(name, **kwargs):
         return {"method": "tools/call", "params": {"name": name, "arguments": kwargs}}
     owner = dict(node_id="root", agent_id="a")
     messages = [{"method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
-                {"method": "tools/list"}, tool("claim_node", **owner)]
+                {"method": "tools/list"}, tool("claim_node", **owner, model_id="gpt-5.4")]
     for name in ("claim_node", "verify_draft", "submit_proof", "submit_refinement", "submit_skeleton"):
         messages.append(tool(name, **owner))
     messages.append(tool("claim_next_node", agent_id="a"))
@@ -347,7 +347,7 @@ def test_remote_stdio_time_cap_after_claim(service):
                     return json.dumps(dict(jsonrpc="2.0", id=1, method="tools/call",
                                            params=dict(name=name, arguments={**owner, **extra}))) + "\n"
 
-                proc.stdin.write(request("claim_node"))
+                proc.stdin.write(request("claim_node", model_id="gpt-5.4"))
                 proc.stdin.flush()
                 assert not json.loads(proc.stdout.readline())["result"]["isError"]
                 time.sleep(0.7)

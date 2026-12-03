@@ -40,13 +40,13 @@ def test_time_verifications_and_retry(svc, monkeypatch):
     now = 1000
     monkeypatch.setattr("time.time", lambda: now)
     svc.create_task(**TASK)
-    svc.claim_node("root", "idle")
+    svc.claim_node("root", "idle", model_id="gpt-5.4")
     now += 1600
     report = svc.get_leaderboard()
     idle, = sessions(svc)
     assert (idle["outcome"], idle["active_seconds"], idle["ended_at"]) == ("EXPIRED_INITIAL_INACTIVITY", 0, now)
     assert report["members"][0]["share_pct"] == 0
-    svc.claim_node("root", "active")
+    svc.claim_node("root", "active", model_id="gpt-5.4")
     verify = svc.verifier.verify
     monkeypatch.setattr(svc.verifier, "verify", lambda *a, **kw: replace(verify(*a, **kw), duration_ms=150))
     now += 60
@@ -68,7 +68,7 @@ def test_time_verifications_and_retry(svc, monkeypatch):
 
 def test_invalid_usage_is_atomic_and_precedes_compile(svc, monkeypatch):
     svc.create_task(**TASK)
-    svc.claim_node("root", "x")
+    svc.claim_node("root", "x", model_id="gpt-5.4")
     monkeypatch.setattr(svc.verifier, "verify", lambda *a, **kw: pytest.fail("invalid usage reached verifier"))
     before = sessions(svc)
     for usage in [
@@ -97,7 +97,7 @@ def test_token_boundary_roundtrips_and_accumulates(svc):
     ]:
         assert validate_token_usage(**usage) == expected, usage
     svc.create_task(**TASK)
-    svc.claim_node("root", "x")
+    svc.claim_node("root", "x", model_id="gpt-5.4")
     maximum = 2**62
     svc.save_checkpoint("root", "x", "", input_tokens=maximum, output_tokens=maximum)
     svc.save_checkpoint("root", "x", "", input_tokens=maximum)
@@ -113,27 +113,27 @@ def test_slots_current_impact_and_global_grouping(svc, monkeypatch):
     monkeypatch.setattr("time.time", lambda: now)
     svc.create_task(**TASK)
     assert svc.get_task_credits("toy")["contributors"] == []
-    svc.claim_node("root", "alice:cursor", model_id="claude-4", harness="cursor")
+    svc.claim_node("root", "alice:cursor", model_id="claude-opus-4-8", harness="cursor")
     svc.save_checkpoint("root", "alice:cursor", note="split into two cases")
     now += 600
     svc.submit_refinement("root", "alice:cursor", children("first", "second"), "by exact first")
-    svc.claim_node("first", "alice:codex-1", model_id="gpt-5", harness="codex")
+    svc.claim_node("first", "alice:codex-1", model_id="gpt-5.4", harness="codex")
     svc.submit_proof("first", "alice:codex-1", "by\n\n  trivial", input_tokens=30, output_tokens=20)
     a = members(svc)["alice"]
-    assert (a["models"], a["harnesses"]) == (["claude-4", "gpt-5"], ["codex", "cursor"])
+    assert (a["models"], a["harnesses"]) == (["claude-opus-4-8", "gpt-5.4"], ["codex", "cursor"])
     assert (a["sessions"], a["verified_leaves"], a["accepted_decompositions"], a["verified_lines"]) == (2, 1, 1, 3)
     assert (a["impact_score"], a["effort_score"], a["total_score"], a["share_pct"]) == (16.12, .67, 16.79, 100)
     credits = svc.get_task_credits("toy")
     assert [c["contributor"] for c in credits["contributors"]] == ["alice:codex-1", "alice:cursor"]
     svc.create_task(**{**TASK, "task_id": "other", "root_node_id": "otherRoot"})
-    svc.replan_node("otherRoot", proof_body="by trivial", contributor="alice:codex-2", model_id="gpt-5",
+    svc.replan_node("otherRoot", proof_body="by trivial", contributor="alice:codex-2", model_id="gpt-5.4",
                     harness="codex", tokens_used=60)
     board = svc.get_leaderboard()
     assert (board["tasks_total"], board["tasks_merged"]) == (2, 1)
     assert len(board["members"]) == 1 and board["members"][0]["sessions"] == 3
     c, g = board["models"]
-    assert (c["model_id"], c["accepted_decompositions"], c["active_minutes"]) == ("claude-4", 1, 10)
-    assert (g["model_id"], g["verified_leaves"], g["self_reported_tokens"], g["sessions"]) == ("gpt-5", 2, 110, 2)
+    assert (c["model_id"], c["accepted_decompositions"], c["active_minutes"]) == ("claude-opus-4-8", 1, 10)
+    assert (g["model_id"], g["verified_leaves"], g["self_reported_tokens"], g["sessions"]) == ("gpt-5.4", 2, 110, 2)
     assert {h["harness"]: h["sessions"] for h in board["harnesses"]} == {"cursor": 1, "codex": 2}
     assert svc.get_task_credits("toy") == credits
 
@@ -144,11 +144,11 @@ def test_handoff_dedup_and_version(tmp_path, monkeypatch):
         with mock_service(tmp_path / f"handoff-{expected}.db", lease_ttl=1500) as svc:
             svc.create_task(**TASK)
             for slot in ("alice:a", "alice:b"):
-                svc.claim_node("root", slot)
+                svc.claim_node("root", slot, model_id="gpt-5.4")
                 svc.save_checkpoint("root", slot, "", note="use True.intro", release=True)
-            svc.claim_node("root", "empty")
+            svc.claim_node("root", "empty", model_id="gpt-5.4")
             svc.save_checkpoint("root", "empty", "  ", release=True)
-            svc.claim_node("root", finisher)
+            svc.claim_node("root", finisher, model_id="gpt-5.4")
             svc.submit_proof("root", finisher, "by trivial")
             rows = members(svc)
             assert rows[finisher.split(":")[0]]["verified_leaves"] == 1
@@ -164,14 +164,14 @@ def test_replan_reports_and_pruning(svc, monkeypatch, checked_failure):
     monkeypatch.setattr("time.time", lambda: now)
     svc.create_task(**TASK, child_specs=children("problem", "busy"), glue_proof="by exact problem")
     for name, family in (("alice", "gpt"), ("alice", "gpt"), ("bob", "claude")):
-        svc.claim_node("problem", name, family)
+        svc.claim_node("problem", name, family, model_id="gpt-5.4")
         checked_failure(svc, "problem")
         response = svc.report_failure("problem", name, "STATEMENT_FALSE", "counterexample", tokens_used=12)
     assert response["status"] == "NEEDS_REPLAN"
     assert members(svc)["alice"]["useful_replan_triggers"] == 0
     svc.replan_node("problem", proof_body="by trivial", tokens_used=30)
     assert {m: members(svc)[m]["useful_replan_triggers"] for m in ("alice", "bob")} == {"alice": 1, "bob": 1}
-    svc.claim_node("busy", "worker")
+    svc.claim_node("busy", "worker", model_id="gpt-5.4")
     now += 80
     svc.replan_node("root", child_specs=children("fresh"), glue_proof="by exact fresh", output_tokens=7)
     rows = members(svc)
@@ -187,19 +187,19 @@ def test_passive_release_and_effort_cap(svc, monkeypatch):
     now = 1000
     monkeypatch.setattr("time.time", lambda: now)
     svc.create_task(**TASK, child_specs=children("first", "second"), glue_proof="by exact first")
-    svc.claim_node("first", "idle")
+    svc.claim_node("first", "idle", model_id="gpt-5.4")
     now += 599
     svc.force_release_node("first")
     idle, = sessions(svc)
     assert (idle["outcome"], idle["active_seconds"]) == ("FORCE_RELEASED", 0)
-    svc.claim_node("first", "spender", available_minutes=120)
+    svc.claim_node("first", "spender", available_minutes=120, model_id="gpt-5.4")
     svc.verify_draft("first", "spender", "by fail")
     for _ in range(5):
         now += 1200
         svc.renew_lease("first", "spender")
     svc.report_failure("first", "spender", "LOCAL_STUCK", "exhausted", tokens_used=50_000_000)
     for node in ("first", "second"):
-        svc.claim_node(node, "solver")
+        svc.claim_node(node, "solver", model_id="gpt-5.4")
         svc.submit_proof(node, "solver", "by trivial")
     solver, spender, idle = svc.get_leaderboard()["members"]
     assert solver["member"] == "solver" and solver["impact_score"] >= 20
@@ -210,7 +210,7 @@ def test_passive_release_and_effort_cap(svc, monkeypatch):
 def test_http_mcp_cli_and_console(svc, tmp_path, capsys):
     svc.create_task(**TASK)
     member = "名字\n#### headline\u202e"
-    svc.claim_node("root", member)
+    svc.claim_node("root", member, model_id="gpt-5.4")
     svc.submit_proof("root", member, "by trivial", tokens_used=100)
     planner, prover = secrets.token_hex(), secrets.token_hex()
     identities = {planner: dict(role="planner", member_id="lead"), prover: dict(role="prover", member_id="peer")}

@@ -23,7 +23,7 @@ REQUESTS = {
 
 def create_and_claim(service):
     service.create_task("Conjectures.Demo.EvenSumBound", "True", task_id="toy", root_node_id="root")
-    return service.claim_node("root", "peer")["lease_epoch"]
+    return service.claim_node("root", "peer", model_id="gpt-5.4")["lease_epoch"]
 
 
 def call(service, name, args):
@@ -42,7 +42,7 @@ def test_successful_replay_after_restart_and_payload_conflict(tmp_path, name, mo
         first = call(service, name, args)
         assert not first["isError"] and json.loads(first["content"][0]["text"])["submission_id"] == "one"
         if name == "save_checkpoint":
-            assert service.claim_node("root", "second")["draft_checkpoint"]["partial_code"]
+            assert service.claim_node("root", "second", model_id="gpt-5.4")["draft_checkpoint"]["partial_code"]
     with closing(ProofMeshDB(path)) as db:
         service = ProofMeshService(db, Verifier("mock"))
         monkeypatch.setattr(service.verifier, "verify", lambda *a, **kw: pytest.fail("receipt replay compiled"))
@@ -65,7 +65,7 @@ def test_incomplete_identity_and_delayed_request_fail_before_work(tmp_path, name
         service = ProofMeshService(db, Verifier("mock"))
         epoch = create_and_claim(service)
         service.force_release_node("root")
-        assert service.claim_node("root", "peer")["lease_epoch"] == epoch + 1
+        assert service.claim_node("root", "peer", model_id="gpt-5.4")["lease_epoch"] == epoch + 1
         monkeypatch.setattr(service.verifier, "verify", lambda *a, **kw: pytest.fail("invalid request compiled"))
         args = dict(node_id="root", agent_id="peer", **REQUESTS[name])
         for fields, error in [(dict(lease_epoch=epoch + 1), "submission_id"), (dict(submission_id="one"), "lease_epoch"),
@@ -90,7 +90,7 @@ def test_lease_replaced_while_verifying_cannot_commit(tmp_path, name, monkeypatc
 
         def reassign(*args, **kwargs):
             service.force_release_node("root")
-            service.claim_node("root", "peer")
+            service.claim_node("root", "peer", model_id="gpt-5.4")
             return verify(*args, **kwargs)
 
         monkeypatch.setattr(service.verifier, "verify", reassign)

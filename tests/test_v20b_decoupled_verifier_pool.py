@@ -62,7 +62,7 @@ def test_mock_cluster(db):
         gate = threading.Barrier(4)
 
         def prove(member):
-            claimed = success(base, keys[member], "claim_next_node", agent_id=member)
+            claimed = success(base, keys[member], "claim_next_node", agent_id=member, model_id="gpt-5.4")
             gate.wait(timeout=5)
             args = dict(node_id=claimed["node_id"], agent_id=member, proof_body="by trivial")
             for tool in ("verify_draft", "submit_proof"):
@@ -128,7 +128,7 @@ def test_lean_worker_compiles_and_audits(db, tmp_path):
     with team_server(service) as base, VerifierWorker(base, backend="lean", project_dir=tmp_path, poll_wait=.2,
                                                      unsafe_host_l1=os.name == "nt"):
         success(base, None, "create_task", **task("real"))
-        node = success(base, None, "claim_next_node", agent_id="peer")["node_id"]
+        node = success(base, None, "claim_next_node", agent_id="peer", model_id="gpt-5.4")["node_id"]
         assert success(base, None, "submit_proof", agent_id="peer", node_id=node, proof_body="by trivial")["ok"]
         merged = service.get_merged_proof("real")
         assert merged["status"] == "MERGED"
@@ -143,7 +143,7 @@ def test_crash_failover_and_stale_writeback(db, monkeypatch):
     keys, tokens = roster(left="verifier", right="verifier")
     service = ProofMeshService(db, RemoteVerifier(db, "mock", job_lease_ttl=1, l1_timeout=6))
     service.create_task(**task("crash"))
-    service.claim_next_node("peer")
+    service.claim_next_node("peer", model_id="gpt-5.4")
     with team_server(service, tokens) as base, ThreadPoolExecutor(1) as clients:
         submit = clients.submit(service.submit_proof, "crashRoot", "peer", "by trivial")
         claim = dict(worker_id="one", backend="mock", wait_seconds=3)
@@ -178,7 +178,7 @@ def test_pre_guard_and_outer_deadline(db):
     pool = RemoteVerifier(db, "lean", l2_enabled=True, l1_timeout=1)
     service = ProofMeshService(db, pool)
     service.create_task(**task("guard"))
-    service.claim_next_node("peer")
+    service.claim_next_node("peer", model_id="gpt-5.4")
     assert not service.submit_proof("guardRoot", "peer", "by sorry")["ok"]
     for result in (pool.preflight("import Unknown.Module\n" + SOURCE, SIG),
                    pool.verify(SOURCE, SIG + "X"), pool.check_axioms(SOURCE, "bad-name")):
@@ -272,7 +272,7 @@ def test_cli_migration_and_dashboard(tmp_path, capsys):
 def test_l2_routing_and_renewal_during_preflight(db, monkeypatch):
     service = ProofMeshService(db, RemoteVerifier(db, "mock", l2_enabled=True, job_lease_ttl=2, l2_timeout=10))
     service.create_task(**task("preflight"))
-    node = service.claim_next_node("peer")["node_id"]
+    node = service.claim_next_node("peer", model_id="gpt-5.4")["node_id"]
     with team_server(service) as base, ThreadPoolExecutor(1) as clients:
         basic = VerifierWorker(base, backend="mock", worker_id="basic")
         capable = VerifierWorker(base, backend="mock", worker_id="container", l2_image="test-fixture")

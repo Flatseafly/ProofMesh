@@ -20,7 +20,7 @@ from test_v02_ops import children, team_server
 
 
 PROVER = {"propose_replan", "list_replan_proposals", "get_model_tiers", "claim_next_node", "list_open_nodes", "claim_node", "verify_draft", "submit_proof", "submit_refinement", "submit_skeleton",
-          "save_checkpoint", "report_failure", "renew_lease", "post_note", "list_notes", "list_failure_history"}
+          "save_checkpoint", "report_failure", "renew_lease", "post_note", "list_notes", "list_failure_history", "get_allowed_import_signatures"}
 PLANNER = { "set_node_routing", "get_cluster_verifiers", "get_dispatch_queue", "update_task_policy", "create_task", "replan_node", "set_node_guidance", "force_release_node",
            "get_task_overview", "get_merged_proof", "get_task_credits", "get_leaderboard",
            "get_metacognition_report"}
@@ -74,7 +74,7 @@ def exercise_parallel_team(service, mode):
 
         def claim(job):
             name, agent, token = job
-            return success(base, token, "claim_node", node_id=name, agent_id=agent)
+            return success(base, token, "claim_node", node_id=name, agent_id=agent, model_id="gpt-5.4")
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             claims = list(pool.map(claim, work))
@@ -90,10 +90,10 @@ def exercise_parallel_team(service, mode):
         assert peer_value(claim(work[1])["draft_checkpoint"]["partial_code"]) == "by trivial"
 
         manage("replan_node", node_id="branch", child_specs=children("oldLeaf"), glue_proof="by exact oldLeaf")
-        manage("claim_node", node_id="oldLeaf", agent_id="alice")
+        manage("claim_node", node_id="oldLeaf", agent_id="alice", model_id="gpt-5.4")
         manage("submit_refinement", node_id="oldLeaf", agent_id="alice",
                child_specs=children("childA", "childB"), glue_proof="by exact childA")
-        manage("claim_node", node_id="childA", agent_id="alice", token_budget=100)
+        manage("claim_node", node_id="childA", agent_id="alice", model_id="gpt-5.4", token_budget=100)
         for name, agent, token in work:
             assert success(base, token, "submit_proof", node_id=name, agent_id=agent, proof_body="by trivial")["ok"]
         final = manage("replan_node", node_id="branch", proof_body="by trivial", contributor="alice",
@@ -117,7 +117,7 @@ def test_role_catalog_and_rest_boundaries(service):
         for name in PLANNER:
             assert call(base, friend, name)["error"] == dict(code=-32003, message="planner role required")
         success(base, planner, "create_task", **TASK)
-        success(base, friend, "claim_node", node_id="root", agent_id="bob")
+        success(base, friend, "claim_node", node_id="root", agent_id="bob", model_id="gpt-5.4")
         for route, args in (("guidance", {"guidance": "Use induction"}), ("release", {"reason": "handoff"})):
             path = "/api/tasks/toy/nodes/root/" + route
             for url, token, expected in ((path, friend, 403), (path.replace("/toy/", "/other/"), planner, 404)):
@@ -125,7 +125,7 @@ def test_role_catalog_and_rest_boundaries(service):
                     http(base, url, args, token)
                 assert exc.value.code == expected
             assert http(base, path, args, planner)[0] == 200
-        handoff = success(base, friend, "claim_node", node_id="root", agent_id="bob")
+        handoff = success(base, friend, "claim_node", node_id="root", agent_id="bob", model_id="gpt-5.4")
         assert handoff["planner_guidance"] == "Use induction"
         assert success(base, friend, "renew_lease", node_id="root", agent_id="bob")["budget"]["verify_attempts_used"] == 0
 
@@ -142,8 +142,8 @@ def test_role_catalog_and_rest_boundaries(service):
         assert err.value.code == 404
         for agent in ("bob", "bob:cursor"):
             assert http(base, path, {}, planner)[0] == 200
-            assert "error" in call(base, friend, "claim_node", node_id="restRoot", agent_id="bob2")
-            assert not call(base, friend, "claim_node", node_id="restRoot", agent_id=agent)["result"]["isError"]
+            assert "error" in call(base, friend, "claim_node", node_id="restRoot", agent_id="bob2", model_id="gpt-5.4")
+            assert not call(base, friend, "claim_node", node_id="restRoot", agent_id=agent, model_id="gpt-5.4")["result"]["isError"]
             assert "error" in call(base, friend, "submit_proof", node_id="restRoot", agent_id="alice", proof_body="by trivial")
 
 
@@ -152,7 +152,7 @@ def test_rolling_inactivity_and_budget_cleanup(service, monkeypatch):
     now = 1000
     monkeypatch.setattr("proofmesh.service.time.time", lambda: now)
     for caps in ({}, {"available_minutes": 120, "max_verify_attempts": 10000, "token_budget": 20000}):
-        claim = service.claim_node("root", "alice", **caps)
+        claim = service.claim_node("root", "alice", model_id="gpt-5.4", **caps)
         budget = claim["budget"]
         assert claim["lease_expires_at"] == now + 25 and budget["lease_policy"] == "rolling_inactivity"
         assert budget["limits_configured"] == bool(caps) and bool(budget["reminder"]) == (not caps)
@@ -164,7 +164,7 @@ def test_rolling_inactivity_and_budget_cleanup(service, monkeypatch):
             service.renew_lease("root", "alice")
         assert service.db.reclaim_expired_leases() == 1
         assert service.db.conn.execute("SELECT token_budget FROM nodes").fetchone()[0] is None
-    service.claim_node("root", "alice", available_minutes=1, token_budget=123)
+    service.claim_node("root", "alice", available_minutes=1, token_budget=123, model_id="gpt-5.4")
     deadline = now + 60
     for _ in range(2):
         now += 20
@@ -180,7 +180,7 @@ def test_rolling_inactivity_and_budget_cleanup(service, monkeypatch):
 
 def test_planner_limits_and_atomic_rejection(service):
     service.create_task(**TASK, child_specs=children(*(f"n{i}" for i in range(8))), glue_proof="by exact n0")
-    service.claim_node("n0", "alice", token_budget=100)
+    service.claim_node("n0", "alice", token_budget=100, model_id="gpt-5.4")
     for size in (1, 5):
         with pytest.raises(ValueError, match="2 to 4"):
             service.submit_refinement("n0", "alice", children(*(f"k{i}" for i in range(size))), "by trivial")
@@ -199,7 +199,7 @@ def test_planner_limits_and_atomic_rejection(service):
 
 def test_planner_takeover_invalidates_inflight_submission(service, monkeypatch):
     service.create_task(**TASK)
-    service.claim_node("root", "worker", token_budget=10)
+    service.claim_node("root", "worker", token_budget=10, model_id="gpt-5.4")
     started, finish = threading.Event(), threading.Event()
     original = service.verifier.verify
 

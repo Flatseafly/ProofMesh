@@ -5,6 +5,7 @@ import os
 import secrets
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -15,9 +16,9 @@ import pytest
 from suite_helpers import mock_service
 
 from proofmesh import cli
-from proofmesh.db import ProofMeshDB
+from proofmesh.db import SCHEMA, ProofMeshDB
 from proofmesh.local_config import discover_local_verifier_env
-from proofmesh.rpc import dispatch
+from proofmesh.rpc import dispatch, tool_definition
 from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.verifier import Verifier
 from test_v02_ops import team_server
@@ -75,7 +76,7 @@ def test_second_distinct_failure_escalates(tmp_path):
             service.create_task(**task("tree"))
             service.set_node_routing("treeRoot", difficulty=difficulty, min_tier=minimum)
             for _ in range(2):
-                assert not fail(service, "deepseek-flash", "LOCAL_STUCK", "same idea")["escalated"]
+                assert not fail(service, "gpt-5.4", "LOCAL_STUCK", "same idea")["escalated"]
             assert fail(service, "kimi-k3.1-pro", "OOM_BLOWUP", "other idea", member="peer2") == dict(
                 status="OPEN", escalated=True, difficulty="hard", min_tier=minimum or "A",
                 replan_triggered=False, replan_reason=None)
@@ -84,10 +85,10 @@ def test_second_distinct_failure_escalates(tmp_path):
 
 def test_stage_two_signals_and_authoritative_note(tmp_path, checked_failure):
     for reports, reason in [
-        ([("deepseek-flash", "MISSING_HYPOTHESIS"), ("qwen4-max", "MISSING_HYPOTHESIS")], "MISSING_HYPOTHESIS"),
+        ([("gpt-5.4", "MISSING_HYPOTHESIS"), ("qwen4-max", "MISSING_HYPOTHESIS")], "MISSING_HYPOTHESIS"),
         ([("qwen4-max", "LOCAL_STUCK"), ("claude-opus-5", "TACTIC_TIMEOUT")], "Tier A"),
-        ([("deepseek-flash", "LOCAL_STUCK"), ("gemini-4-neon", "OOM_BLOWUP")], "Tier S"),
-        ([("unknown", "HYPOTHESIS_WEAK")] * 3, "3 distinct failures"),
+        ([("gpt-5.4", "LOCAL_STUCK"), ("gemini-4-neon", "OOM_BLOWUP")], "Tier S"),
+        ([("qwen4-max", "HYPOTHESIS_WEAK")] * 3, "3 distinct failures"),
     ]:
         with mock_service(tmp_path / f"{reason}.db") as service:
             service.create_task(**task("tree"))
@@ -104,26 +105,26 @@ def test_stage_two_signals_and_authoritative_note(tmp_path, checked_failure):
 
 
 def test_compile_time_trigger_and_full_bulletin(service, checked_failure):
-    service.claim_node("treeRoot", "peer", model_id="deepseek-flash")
+    service.claim_node("treeRoot", "peer", model_id="gpt-5.4")
     checked_failure(service, "treeRoot", duration_ms=900000)
     with service.db.transaction() as conn:
         conn.executemany("""INSERT INTO task_notes(task_id,kind,author_member,author_role,authority,content,created_at)
                             VALUES('tree','question','peer','prover','untrusted_peer','?',?)""", ((i,) for i in range(500)))
     service.report_failure("treeRoot", "peer", "LOCAL_STUCK", "one")
-    result = fail(service, "deepseek-flash", "TACTIC_TIMEOUT", "two", member="peer2")
+    result = fail(service, "gpt-5.4", "TACTIC_TIMEOUT", "two", member="peer2")
     assert result["replan_triggered"] and "900000 ms" in result["replan_reason"]
     assert not service.list_notes("tree", kind="blocker")["notes"]
 
 
 def test_surgical_replacement_preserves_subtrees_and_sessions(lean):
     def prove(node):
-        lean.claim_node(node, "author" + node)
+        lean.claim_node(node, "author" + node, model_id="gpt-5.4")
         assert lean.submit_proof(node, "author" + node, "by exact helper", helpers="private theorem helper : True := by trivial")["ok"]
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(prove, ("A", "B")))
     lean.replan_node("D", child_specs=[child("E")], glue_proof="by exact E")
-    lean.claim_node("E", "old")
+    lean.claim_node("E", "old", model_id="gpt-5.4")
     def retained():
         return [list(lean.db.conn.execute("SELECT * FROM " + table + " WHERE node_id IN ('A','B') ORDER BY node_id"))
                 for table in ("nodes", "contribution_sessions")]
@@ -208,10 +209,13 @@ def test_proposal_review_and_credit(lean):
         assert rejected["status"] == "REJECTED" and rejected["review_note"] == f"<{delimiter}>\nlater\n</{delimiter}>"
         accepted = lean.review_replan_proposal(second["proposal_id"], "approve")
         assert accepted["proposal"]["status"] == "APPROVED" and accepted["proposal"]["reviewed_by"] == "owner"
-        assert accepted["task"]["pending_proposals"] == [third]
+        assert accepted["task"]["pending_proposals"] == []
+        [superseded] = lean.list_replan_proposals("tree", "SUPERSEDED")["proposals"]
+        assert superseded["proposal_id"] == third["proposal_id"]
+        assert superseded["reviewed_by"] is superseded["reviewed_at"] is None
         with pytest.raises(ValueError, match="pending"):
             lean.review_replan_proposal(second["proposal_id"], "approve")
-        with pytest.raises(ValueError, match="target node changed since proposal was created"):
+        with pytest.raises(ValueError, match="pending"):
             lean.review_replan_proposal(third["proposal_id"], "approve")
     [credit] = lean.get_task_credits("tree")["members"]
     assert credit["member"] == "author" and credit["accepted_decompositions"] == 1
@@ -220,10 +224,74 @@ def test_proposal_review_and_credit(lean):
         "DECOMPOSED", "author", "kimi-k3.1-pro", "kimi", "codex")
 
 
+def test_direct_replan_frees_proposal_quota_and_preserves_kept_subtree(lean):
+    with authenticated_as("planner", "owner"):
+        lean.replan_node("B", child_specs=[child("BChild")], glue_proof="by exact BChild")
+    with authenticated_as("prover", "peer"):
+        root = lean.propose_replan("treeRoot", "by exact A", "keep A", keep_children=["A"])["proposal"]
+    with authenticated_as("prover", "pruned"):
+        branch = lean.propose_replan("B", "by exact BChild", "keep child", keep_children=["BChild"])["proposal"]
+        descendant = lean.propose_replan("BChild", "by exact Nested", "split", child_specs=[child("Nested")])["proposal"]
+    with authenticated_as("prover", "kept"):
+        kept = lean.propose_replan("A", "by exact Kept", "split", child_specs=[child("Kept")])["proposal"]
+
+    with authenticated_as("planner", "owner"):
+        overview = lean.replan_node("treeRoot", keep_children=["A"], glue_proof="by exact A")
+        assert overview["pending_proposals"] == [kept]
+        superseded = lean.list_replan_proposals("tree", "SUPERSEDED")["proposals"]
+        assert {proposal["proposal_id"] for proposal in superseded} == {
+            root["proposal_id"], branch["proposal_id"], descendant["proposal_id"],
+        }
+        with pytest.raises(ValueError, match="pending"):
+            lean.review_replan_proposal(descendant["proposal_id"], "reject")
+    with authenticated_as("prover", "peer"):
+        replacement = lean.propose_replan("treeRoot", "by exact A", "try again", keep_children=["A"])["proposal"]
+        assert replacement["status"] == "PENDING" and replacement["target_version"] == 2
+
+
+def test_migration_supersedes_stale_pending_proposals_on_existing_boards(tmp_path, capsys):
+    path = tmp_path / "legacy.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.executescript(SCHEMA.replace(", 'SUPERSEDED'", ""))
+        conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+                        VALUES('tree','Conjectures.Demo.Tree','True','[]','mock')""")
+        conn.executemany("""INSERT INTO nodes(node_id,task_id,statement,imports,status,version)
+                            VALUES(?,'tree','True','[]',?,?)""", [
+            ("current", "OPEN", 2), ("removed", "PRUNED", 1),
+        ])
+        conn.executemany("""INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,target_version,status,
+                        proposer_member,child_specs,glue_proof,rationale,reviewed_by,created_at,reviewed_at)
+                        VALUES(?,'tree',?,?,?,'peer','[]','by trivial','retained history',?,1,?)""", [
+            ("old_version", "current", 1, "PENDING", None, None),
+            ("pruned_node", "removed", 1, "PENDING", None, None),
+            ("active", "current", 2, "PENDING", None, None),
+            ("accepted", "removed", 1, "APPROVED", "owner", 2),
+            ("denied", "current", 1, "REJECTED", "owner", 3),
+        ])
+        conn.commit()
+
+    for _ in range(2):
+        with closing(ProofMeshDB(path)) as db:
+            assert list(db.conn.execute("PRAGMA foreign_key_check")) == []
+            assert "replan_proposals_task" in {row["name"] for row in db.conn.execute("PRAGMA index_list(replan_proposals)")}
+            svc = ProofMeshService(db, Verifier("mock"))
+            proposals = {row["proposal_id"]: row for row in svc.list_replan_proposals("tree")["proposals"]}
+            assert {key: row["status"] for key, row in proposals.items()} == {
+                "old_version": "SUPERSEDED", "pruned_node": "SUPERSEDED", "active": "PENDING",
+                "accepted": "APPROVED", "denied": "REJECTED",
+            }
+            assert proposals["accepted"]["reviewed_by"] == "owner" and proposals["denied"]["reviewed_at"] == 3
+            assert proposals["old_version"]["glue_proof"] == "by trivial"
+    assert "SUPERSEDED" in tool_definition("list_replan_proposals")["inputSchema"]["properties"]["status"]["enum"]
+    assert cli.main(["proposals", "list", "--db", str(path), "--task-id", "tree", "--status", "SUPERSEDED", "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)["proposals"]
+    assert {proposal["proposal_id"] for proposal in listed} == {"old_version", "pruned_node"}
+
+
 def test_concurrent_changes_during_compile(lean, monkeypatch):
     verify = lean.verifier.verify
     def change_kept(*args, **kwargs):
-        lean.claim_node("A", "new-lease")
+        lean.claim_node("A", "new-lease", model_id="gpt-5.4")
         return verify(*args, **kwargs)
     monkeypatch.setattr(lean.verifier, "verify", change_kept)
     with pytest.raises(ValueError, match="children changed"):

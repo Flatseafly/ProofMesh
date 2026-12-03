@@ -90,7 +90,10 @@ def main():
     last_tools_hash = None
     db = ProofMeshDB(args.db) if args.db else None
     try:
-        service = ProofMeshService(db, Verifier(args.verifier_backend)) if db else None
+        service = None
+        if db:
+            service = ProofMeshService(db, Verifier(args.verifier_backend),
+                                       import_signature_index=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"))
         for line in sys.stdin.buffer:
             notify = False
             try:

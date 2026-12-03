@@ -110,7 +110,7 @@ def blackboard(tmp_path, monkeypatch):
                                      {"node_id": "step", "statement": "True", "depends_on": ["fact"]}],
                         glue_proof="by exact step")
         svc.create_task("Conjectures.Demo.Other", "True", task_id="other", root_node_id="second")
-        svc.claim_node("second", "b")
+        svc.claim_node("second", "b", model_id="gpt-5.4")
         svc.submit_proof("second", "b", "by trivial")
         yield svc
 
@@ -144,7 +144,7 @@ def test_status_export_and_credits(tmp_path, blackboard, capsys, mode, monkeypat
         assert cli.main(["status", *source, "--json"]) == 0
         assert [t["task_id"] for t in json.loads(capsys.readouterr().out)] == ["first", "other"]
         assert cli.main(["status", "missing", *source]) == 1
-        blackboard.claim_node("fact", "alice")
+        blackboard.claim_node("fact", "alice", model_id="gpt-5.4")
         with blackboard.db.transaction() as conn:
             conn.execute("UPDATE nodes SET status='NEEDS_REPLAN' WHERE node_id='step'")
         assert cli.main(["status", "first", *source, "--json"]) == 0
@@ -189,7 +189,7 @@ def test_status_export_and_credits(tmp_path, blackboard, capsys, mode, monkeypat
 
 
 def test_health_roles_and_recent_task_scoped_runs(blackboard):
-    blackboard.claim_node("fact", "alice")
+    blackboard.claim_node("fact", "alice", model_id="gpt-5.4")
     for _ in range(30):
         blackboard.verify_draft("fact", "alice", "by fail")
     blackboard.submit_proof("fact", "alice", "by trivial")

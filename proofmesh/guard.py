@@ -106,6 +106,10 @@ _COMMENT_START = re.compile(r"--[^\n]*|/-|-/")
 _BLOCK_MARKER = re.compile(r"/-|-/")
 
 
+def is_base_import(module):
+    return module in {"Mathlib", "Main", "Statements"} or module.startswith(("Mathlib.", "Lib.", "New."))
+
+
 def visible_source(source):
     """Mask nested and line comments while preserving every source offset."""
     visible = []
@@ -229,9 +233,7 @@ def check_lean_source(
         mod = m.group(1)
         imports.append(mod)
         if allowed_imports is not None:
-            base_ok = mod in {"Mathlib", "Main", "Statements"} or mod.startswith(
-                ("Mathlib.", "Lib.", "New.")
-            )
+            base_ok = is_base_import(mod)
             listed_ok = mod in allowed_imports or (
                 "ResearchSupport.GRH" in allowed_imports
                 and mod.startswith("ResearchSupport.GRHSource.")

@@ -21,6 +21,9 @@ proofmesh-server = "proofmesh.server:main"
 proofmesh-import-gap = "proofmesh.import_gap:main"
 proofmesh-mcp-stdio = "proofmesh.mcp_stdio:main"
 
+[tool.setuptools.package-data]
+proofmesh = ["export_signatures.lean"]
+
 [tool.setuptools.packages.find]
 include = ["proofmesh*"]
 

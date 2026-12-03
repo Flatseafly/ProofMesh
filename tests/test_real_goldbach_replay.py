@@ -80,12 +80,12 @@ def test_fixed_budget_to_dyadic(tmp_path, capsys, monkeypatch):
     ]
     start = time.monotonic()
     with closing(ProofMeshDB(tmp_path / "replay.sqlite")) as db:
-        svc = ProofMeshService(db, verifier)
+        svc = ProofMeshService(db, verifier, tier_overrides={"replay-prover": "B"})
         svc.create_task(MODULE, gap["statement"], task_id="replay", root_node_id="root",
                         imports=["Mathlib"], child_specs=children, glue_proof=GLUE)
         with serving(svc) as base:
             for harness, node, proof, helpers in proofs:
-                client = Client(base, harness, "unknown")
+                client = Client(base, harness, "unknown", "replay-prover")
                 client.call("claim_node", node_id=node)
                 result = client.call("submit_proof", node_id=node, proof_body=proof, helpers=helpers)
                 assert result["ok"] and result["compiler_checked"], result["diagnostic"]

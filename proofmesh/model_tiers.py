@@ -8,7 +8,8 @@ from pathlib import Path
 NODE_DIFFICULTIES = ("hard", "normal", "chore")
 MODEL_TIERS = ("S", "A", "B", "C")
 ALL_TIERS = (*MODEL_TIERS, "U")
-TIER_RANKS = {"S": 4, "A": 3, "B": 2, "C": 1, "U": 0}
+SKELETON_ONLY_TIERS = ("C", "U")
+TIER_RANKS = {"S": 4, "A": 3, "B": 2, "C": 1, "U": 1}
 DIFFICULTY_TARGET_RANK = {"hard": 4, "normal": 2, "chore": 1}
 SOURCES = ("FrontierMath v2 Tiers 1-3 (Epoch AI, 2026-11-27)",
            "MathArena expected performance (ETH Zurich, 2026-12-01)",
@@ -18,8 +19,8 @@ RUBRIC = {
     "S": "FrontierMath v2 T1-3 ≥ 91% / MathArena ≥ 85% / AA HLE-Diamond ≥ 70% — apex research & olympiad math leaders",
     "A": "FrontierMath v2 T1-3 85–91% / MathArena 70–85% / AA HLE-Diamond 60–70% — high-tier theorem provers",
     "B": "FrontierMath v2 T1-3 70–85% / MathArena 50–70% / AA HLE-Diamond 45–60% — mid-tier provers",
-    "C": "Baseline floor (DeepSeek V4.1 Flash class: FrontierMath v2 T1-3 ~60–70% / MathArena ~40–50%) for routine chores",
-    "U": "Unknown or below the DeepSeek V4.1 Flash math floor",
+    "C": "Baseline floor (DeepSeek V4.1 Flash class: FrontierMath v2 T1-3 ~60–70% / MathArena ~40–50%) for filling skeleton holes submitted by S/A/B models",
+    "U": "Unknown or below the DeepSeek V4.1 Flash math floor; routed like tier C",
 }
 
 # Snapshot 2026-12-02.  Each row is the tier that model reaches on at least one
@@ -149,6 +150,4 @@ def tier_catalog_payload(overrides=None):
 
 def tier_distance(caller_tier, difficulty="normal", preferred_tier=None):
     target = TIER_RANKS[preferred_tier] if preferred_tier else DIFFICULTY_TARGET_RANK[difficulty]
-    if caller_tier == "U":
-        return 2 if difficulty == "hard" or preferred_tier in ("S", "A") else 0
     return abs(TIER_RANKS[caller_tier] - target)

@@ -36,7 +36,7 @@ def test_named_lease_identity_at_both_entry_points(tmp_path):
     for role in ["planner", "admin", "prover"]:
         with mock_service(tmp_path / f"{role}.db") as service:
             service.create_task(**task("tree"))
-            service.claim_node("treeRoot", "peer:one")
+            service.claim_node("treeRoot", "peer:one", model_id="gpt-5.4")
             keys, tokens = roster(member=role)
             lease = dict(node_id="treeRoot", agent_id="peer:one")
             with team_server(service, tokens) as base, authenticated_as(role, "member"):
@@ -55,7 +55,7 @@ def test_named_lease_identity_at_both_entry_points(tmp_path):
                         getattr(service, tool)(**args)
                 if role != "prover":
                     service.force_release_node("treeRoot")
-                    assert service.claim_node("treeRoot", "member:two")["node_id"] == "treeRoot"
+                    assert service.claim_node("treeRoot", "member:two", model_id="gpt-5.4")["node_id"] == "treeRoot"
 
 
 def test_registry_and_invite_bootstrap(service):
@@ -92,7 +92,7 @@ def add_proposal(service, pid="p"):
 def test_agent_projections_and_human_review(service):
     service.create_task(**task("tree", owner_planner="owner"))
     with authenticated_as("prover", "peer"):
-        service.claim_node("treeRoot", "peer")
+        service.claim_node("treeRoot", "peer", model_id="gpt-5.4")
         service.report_failure("treeRoot", "peer", "LOCAL_STUCK", "idea")
         service.post_note("tree", "peer note")
     service.post_note("tree", "planner note")
@@ -148,24 +148,24 @@ def test_member_lease_limit_and_failure_independence(service, monkeypatch):
     service = ProofMeshService(service.db, Verifier("mock"))
     service.create_task(**task("tree", 2))
     with authenticated_as("planner", "peer"):
-        service.claim_node("tree0", "peer")
+        service.claim_node("tree0", "peer", model_id="gpt-5.4")
         with pytest.raises(ValueError, match="active lease limit"):
-            service.claim_next_node("peer:two")
+            service.claim_next_node("peer:two", model_id="gpt-5.4")
         for i in range(2):
             result = service.report_failure("tree0", "peer", "LOCAL_STUCK", f"idea {i}")
             assert not result["escalated"]
-            service.claim_node("tree0", "peer")
+            service.claim_node("tree0", "peer", model_id="gpt-5.4")
         service.save_checkpoint("tree0", "peer", release=True)
-        service.claim_node("tree1", "peer:two")
+        service.claim_node("tree1", "peer:two", model_id="gpt-5.4")
     with authenticated_as("prover", "peer2"):
-        service.claim_node("tree0", "peer2")
+        service.claim_node("tree0", "peer2", model_id="gpt-5.4")
         result = service.report_failure("tree0", "peer2", "LOCAL_STUCK", "third idea")
         assert (result["escalated"], result["difficulty"], result["min_tier"]) == (True, "hard", "A")
 
 
 def test_worker_reserve_during_synchronous_mcp(service):
     service.create_task(**task("work"))
-    service.claim_node("workRoot", "peer")
+    service.claim_node("workRoot", "peer", model_id="gpt-5.4")
     pool = service.verifier = RemoteVerifier(service.db, "mock", l1_timeout=5)
     keys, tokens = roster(peer="prover", worker="verifier")
     with ProofMeshHTTPServer(("127.0.0.1", 0), service, tokens=tokens, max_connections=1) as host:
