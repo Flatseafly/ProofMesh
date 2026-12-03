@@ -1066,3 +1066,161 @@ def test_evaluator_receipt_roundtrips_through_consistency_and_evidence(tmp_path,
     checked = benchmark.validate_record(persisted, benchmark.REGISTRY, receipt)
     assert checked["evidence_level"] == "files_checked" and checked["status"] == expected
     assert not checked["mathematical_success_certified"]
+
+
+@pytest.mark.parametrize("origin", ["historical_external", "local_lean"])
+@pytest.mark.parametrize("status", ["GUARD_REJECTED", "NOT_RUN", "ENV_BLOCKED"])
+@pytest.mark.parametrize("log", [
+    '"ProofMeshBenchmarkLeanStarted" : String\n',
+    "Candidate.lean:4:2: error: unknown identifier\n",
+    "C:\\tmp\\Proof.lean:2:1: warning: unused variable\r\n",
+])
+def test_zero_call_evidence_rejects_lean_execution(tmp_path, origin, status, log):
+    _, row = _reference_receipt()
+    candidate = b"theorem root : True := True.intro\n"
+    (tmp_path / "candidate.lean").write_bytes(candidate)
+    row.update(origin=origin, status=status, mathematical_target_passed=False,
+               launcher_invoked=False, compiler_invoked=False, verification_attempts=0,
+               exit_code=None, axioms={}, verified_parts=[],
+               **benchmark.source_counts(candidate), candidate_sha256=benchmark.digest(candidate),
+               evidence_files={"candidate": "candidate.lean", "log": "lean.log"})
+    path = tmp_path / "receipt.json"
+    archive = tmp_path / "archive.json"
+
+    def write_evidence(text):
+        (tmp_path / "lean.log").write_bytes(text.encode())
+        row.update(**benchmark.diagnostic_counts(text), log_sha256=benchmark.digest(text.encode()))
+        benchmark.write_json(path, row)
+
+    write_evidence(log)
+    with pytest.raises(ValueError, match="zero compiler invocations conflict with Lean execution evidence"):
+        benchmark.validate_record(row, benchmark.REGISTRY, tmp_path)
+    args = (["import-history", str(path), "--evidence-dir", str(tmp_path), "--output", str(archive)]
+            if origin == "historical_external" else ["compare", str(path), "--evidence-dir", str(tmp_path)])
+    assert benchmark.main(args) == 1 and not archive.exists()
+    write_evidence("line 4: import Secret.Module is not allowed\n")
+    assert benchmark.main(args) == 0
+    assert benchmark.validate_record(row, benchmark.REGISTRY, tmp_path)["evidence_level"] == "files_checked"
+    if origin == "historical_external":
+        assert benchmark.read_json(archive)[0]["evidence_level"] == "files_checked"
+
+
+@pytest.mark.parametrize("origin", ["historical_external", "local_lean"])
+@pytest.mark.parametrize("issue", ["none", "missing", "truncated", "placeholder", "unapproved"])
+def test_audit_failed_must_match_reconstructed_audit(tmp_path, origin, issue):
+    manifest, row = _reference_receipt()
+    candidate = b"theorem root : True := True.intro\n"
+    contract = manifest["contract"]
+    names = contract["roots"] + (contract["certificates"] if origin == "local_lean" else [])
+    last = names[-1]
+    axioms = {name: [] for name in names}
+    issues = {}
+    if issue == "missing":
+        del axioms[last]
+        issues[last] = "missing"
+    elif issue == "unapproved":
+        axioms[last] = ["sorryAx"]
+        issues[last] = "unapproved"
+    log = '"ProofMeshBenchmarkLeanStarted" : String\n' + "".join(
+        f"'{name}' depends on axioms: [{', '.join(uses)}]\n" if uses
+        else f"'{name}' does not depend on any axioms\n" for name, uses in axioms.items())
+    if issue == "placeholder":
+        log += "Proof.lean:4:1: warning: declaration uses 'sorry'\n"
+    (tmp_path / "candidate.lean").write_bytes(candidate)
+    (tmp_path / "lean.log").write_bytes(log.encode())
+    row.update(origin=origin, status="AUDIT_FAILED", mathematical_target_passed=False,
+               launcher_invoked=True, compiler_invoked=True, verification_attempts=1,
+               exit_code=0, axioms=axioms, axiom_report_issues=issues, verified_parts=[],
+               diagnostic_truncated=issue == "truncated", **benchmark.source_counts(candidate),
+               **benchmark.diagnostic_counts(log), candidate_sha256=benchmark.digest(candidate),
+               log_sha256=benchmark.digest(log.encode()),
+               evidence_files={"candidate": "candidate.lean", "log": "lean.log"})
+    path = tmp_path / "receipt.json"
+    archive = tmp_path / "archive.json"
+    benchmark.write_json(path, row)
+    args = (["import-history", str(path), "--evidence-dir", str(tmp_path), "--output", str(archive)]
+            if origin == "historical_external" else ["compare", str(path), "--evidence-dir", str(tmp_path)])
+    if issue == "none":
+        with pytest.raises(ValueError, match="AUDIT_FAILED conflicts with the audit status"):
+            benchmark.validate_record(row, benchmark.REGISTRY, tmp_path)
+        assert benchmark.main(args) == 1 and not archive.exists()
+    else:
+        assert benchmark.main(args) == 0
+        assert benchmark.validate_record(row, benchmark.REGISTRY, tmp_path)["status"] == "AUDIT_FAILED"
+        if origin == "historical_external":
+            assert benchmark.read_json(archive)[0]["status"] == "AUDIT_FAILED"
+
+
+@pytest.mark.parametrize("header", [
+    "-- copyright header\nimport Mathlib\n",
+    "/- header\n /- nested -/\n-/\nimport Mathlib\n",
+    "/- header -/ import Mathlib\n",
+    "import Mathlib /- trailing\n -/\n",
+    "import /- inline -/ Mathlib\n",
+    "import Mathlib\n-- separator\nimport Mathlib.Data.Real.Basic\n",
+])
+def test_real_guard_and_wrapper_accept_commented_import_headers(monkeypatch, header):
+    source = header + "theorem root : True := True.intro\n"
+    allowed = ["Mathlib", "Mathlib.Data.Real.Basic"]
+    guard = check_lean_source(source, allowed_imports=set(allowed))
+    assert guard.ok and guard.imports
+    seen = []
+
+    def compiler(command, *, output, on_invoke, **_):
+        on_invoke(command)
+        seen.append(Path(command[-1]).read_text(encoding="utf-8"))
+        output.write(b"'root' does not depend on any axioms\n")
+        return 0, None
+
+    monkeypatch.setattr(verifier_module, "run_compiler", compiler)
+    verifier = Verifier(backend="lean", l1_sandbox="none", unsafe_host_l1=True)
+    result = verifier.verify_module(source, declarations=["root"], allowed_imports=allowed)
+    assert result["status"] == "VERIFIED" and result["compiler_invoked"] is True
+    visible = visible_source(seen[0])
+    scope = visible.index("section ProofMeshBenchmarkCandidate")
+    assert visible.rindex("import ") < scope < visible.index("theorem root")
+    assert visible.count("import ") == len(guard.imports)
+
+
+@pytest.mark.parametrize("source", [
+    "/- header -/\nimport Secret.Module\ntheorem root : True := True.intro\n",
+    "-- header\nimport Mathlib\ntheorem root : True := True.intro\nimport Secret.Module\n",
+    "/- sorry -/\nimport Mathlib\ntheorem root : True := True.intro\n",
+    "/- unclosed header\nimport Mathlib\ntheorem root : True := True.intro\n",
+])
+def test_commented_header_does_not_relax_forbidden_token_or_import_policy(source):
+    assert not check_lean_source(source, allowed_imports={"Mathlib"}).ok
+
+
+@pytest.mark.parametrize("body, allowed", [
+    ("section\nlocal instance : Inhabited Nat := ⟨0⟩\nend\n", True),
+    ("local instance : Inhabited Nat := ⟨0⟩\n", True),
+    ("section\nlocal /- scoped -/ instance : Inhabited Nat := ⟨0⟩\nend\n", True),
+    ("section\ninstance : Inhabited Nat := ⟨0⟩\nend\n", False),
+    ("instance : Inhabited Nat := ⟨0⟩\n", False),
+    ("export Nat (zero)\n", False),
+    ("namespace ProofMeshBenchmarkContract\nend ProofMeshBenchmarkContract\n", False),
+    ("end\nsection\nlocal instance : Inhabited Nat := ⟨0⟩\n", False),
+    ("section\nlocal instance : Inhabited Nat := ⟨0⟩\n", False),
+])
+def test_module_scoped_instances_preserve_contract_environment(monkeypatch, body, allowed):
+    source = body + "theorem root : True := True.intro\n"
+    calls = []
+
+    def compiler(command, *, output, on_invoke, **_):
+        on_invoke(command)
+        calls.append(Path(command[-1]).read_text(encoding="utf-8"))
+        output.write(b"'root' does not depend on any axioms\n'cert' does not depend on any axioms\n")
+        return 0, None
+
+    monkeypatch.setattr(verifier_module, "run_compiler", compiler)
+    verifier = Verifier(backend="lean", l1_sandbox="none", unsafe_host_l1=True)
+    result = verifier.verify_module(source, declarations=["root"], allowed_imports=[], certificates=["cert"],
+                                    trusted_suffix="theorem cert : True := True.intro\n")
+    if allowed:
+        assert result["status"] == "VERIFIED" and len(calls) == 1
+        assert (calls[0].index("local ") < calls[0].index("end ProofMeshBenchmarkCandidate")
+                < calls[0].index("theorem cert"))
+    else:
+        assert result["status"] == "GUARD_REJECTED" and not calls
+        assert result["compiler_invoked"] is False

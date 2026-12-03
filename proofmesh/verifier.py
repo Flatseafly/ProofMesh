@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from .guard import check_lean_source, normalize_sublemma_hygiene, signature_present, visible_source
+from .guard import check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene, signature_present, visible_source
 from .local_config import build_lean_env, find_lake_in_dir
 
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
@@ -693,9 +693,13 @@ class Verifier(VerificationChecks):
             issues.extend(f"benchmark import is not allowed: {name}"
                           for name in guard.imports if name not in allowed_imports)
             visible = visible_source(source)
-            reserved = rf"\b(?:instance|export|{BENCHMARK_SCOPE}|{BENCHMARK_CONTRACT})\b"
+            reserved = rf"\b(?:export|{BENCHMARK_SCOPE}|{BENCHMARK_CONTRACT})\b"
             if visible is None or re.search(reserved, visible):
                 issues.append("candidate must preserve the contract scope and instance environment")
+            # Local instances disappear with the enclosing evaluator section.
+            # Reuse the shared fragment policy to reject global instances,
+            # exports and unbalanced blocks before that section is generated.
+            issues.extend(check_scoped_fragment(source))
             if issues:
                 return dict(status="GUARD_REJECTED", errors=issues, diagnostic="", axioms={},
                             compiler_checked=False, compiler_invoked=False, launcher_invoked=False)
@@ -908,23 +912,29 @@ class Verifier(VerificationChecks):
         return failures
 
     @staticmethod
-    def _has_source_diagnostic(diagnostic, source_path):
+    def _has_source_diagnostic(diagnostic, source_path=None):
         def key(path):
             path = path.replace("\\", "/")
             return path.casefold() if os.name == "nt" else path
 
-        source = key(source_path)
-        accepted = {source, source.rsplit("/", 1)[-1]}
-        return any(key(match[1]) in accepted for match in re.finditer(
+        # Live runs must match their own generated source; imported zero-call
+        # receipts have no trusted source path, so any Lean file diagnostic
+        # contradicts a claim that the compiler never ran.
+        accepted = None
+        if source_path is not None:
+            source = key(source_path)
+            accepted = {source, source.rsplit("/", 1)[-1]}
+        return any(accepted is None or key(match[1]) in accepted for match in re.finditer(
             r"^(.+?\.lean):\d+:\d+: (?:error|warning|info)(?=[:(])", diagnostic, re.M))
 
     @staticmethod
-    def _observe_lean_invocation(diagnostic, observed):
+    def _observe_lean_invocation(diagnostic, observed, *, any_source=False):
         """Record compiler evidence, not just successful spawning of Lake."""
         normalized = diagnostic.replace("\r\n", "\n").replace("\r", "\n")
         if f'"{LEAN_START_MARKER}" : String' in normalized.splitlines():
             evidence = "lean_marker"
-        elif Verifier._has_source_diagnostic(normalized, observed.get("requested_command", ["Proof.lean"])[-1]):
+        elif Verifier._has_source_diagnostic(
+                normalized, None if any_source else observed.get("requested_command", ["Proof.lean"])[-1]):
             evidence = "lean_diagnostic"
         elif observed.get("axioms") or "ambiguous" in observed.get("axiom_report_issues", {}).values():
             evidence = "lean_axiom_report"

@@ -569,7 +569,23 @@ def validate_record(row, registry, evidence_dir):
                 "zero compiler invocations cannot have axiom reports in the log")
         observed = {}
         Verifier._module_result(text, row.get("exit_code") if type(row.get("exit_code")) is int else 0,
-                                None, sorted(targets), observed)
+                                None, sorted(targets), observed,
+                                truncated=row.get("diagnostic_truncated", False))
+        if no_audit:
+            Verifier._observe_lean_invocation(text, observed, any_source=True)
+            require(observed["compiler_invoked"] is not True,
+                    "zero compiler invocations conflict with Lean execution evidence in the log")
+        if unknown:
+            # Keep live-run attribution to its own source (dependency errors
+            # alone do not prove that the candidate compiler was launched).
+            requested = row.get("requested_command")
+            if isinstance(requested, list) and requested and isinstance(requested[-1], str):
+                observed["requested_command"] = requested
+            Verifier._observe_lean_invocation(text, observed)
+            require(observed["compiler_invoked"] is not True,
+                    "observed compiler evidence conflicts with unknown invocation")
+        require(status != "AUDIT_FAILED" or observed["status"] == "AUDIT_FAILED",
+                "AUDIT_FAILED conflicts with the audit status reconstructed from the log")
         require(observed["axioms"] == {k: sorted(set(v)) for k, v in axioms.items()}
                 and (not passed or observed["status"] == "VERIFIED"),
                 "record differs from the axiom evidence")
