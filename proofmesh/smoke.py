@@ -64,7 +64,7 @@ def fetch(base, tail):
         return json.load(response)
 
 
-def run_flow(base, *, exercise_expiry=True):
+def run_flow(base, *, exercise_expiry=True, expire_lease=None, expiry_wait=6):
     claude = Client(base, "claude-code", "claude")
     if len(claude.call("list_open_nodes", task_id=TASK)) != 2:
         raise ValueError("expected two open demo nodes")
@@ -80,8 +80,10 @@ def run_flow(base, *, exercise_expiry=True):
         raise ValueError("failure report did not release node")
     if exercise_expiry:
         # Failure reports release immediately. Claim again, then vanish without a release.
-        claude.call("claim_node", node_id="sub_1")
-        deadline = time.monotonic() + 6
+        claim = claude.call("claim_node", node_id="sub_1")
+        if expire_lease is not None:
+            expire_lease("sub_1", claim["lease_epoch"])
+        deadline = time.monotonic() + expiry_wait
         while True:
             state = next(n["status"] for n in fetch(base, "")["nodes"] if n["node_id"] == "sub_1")
             if state == "OPEN":
@@ -118,8 +120,19 @@ def run_flow(base, *, exercise_expiry=True):
 
 def run_smoke(backend, project_dir=None, *, exercise_expiry=False):
     with tempfile.TemporaryDirectory() as tmp, closing(
-        ProofMeshDB(Path(tmp, "demo.sqlite3"), lease_ttl=1 if exercise_expiry else 180)
+        ProofMeshDB(Path(tmp, "demo.sqlite3"), lease_ttl=180)
     ) as db:
+        # Expire only the deliberately abandoned claim in this private demo DB.
+        # A one-second TTL for every claim makes normal HTTP/CI delays flaky.
+        def expire_lease(node_id, epoch):
+            with db.transaction() as conn:
+                changed = conn.execute(
+                    "UPDATE nodes SET lease_expires_at=? WHERE node_id=? AND lease_epoch=? AND status='LEASED'",
+                    (time.time() - 1, node_id, epoch),
+                ).rowcount
+                if changed != 1:
+                    raise ValueError("expected the abandoned demo lease")
+
         verifier = Verifier(backend, project_dir=project_dir)
         if not exercise_expiry:
             # The operator smoke test exercises L1 independently of deployment-specific Docker preflight.
@@ -130,7 +143,10 @@ def run_smoke(backend, project_dir=None, *, exercise_expiry=False):
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
             thread.start()
             try:
-                return run_flow(f"http://127.0.0.1:{server.server_port}", exercise_expiry=exercise_expiry)
+                return run_flow(f"http://127.0.0.1:{server.server_port}", exercise_expiry=exercise_expiry,
+                                expire_lease=expire_lease if exercise_expiry else None,
+                                # With the normal TTL, the reconciler polls every 30 seconds.
+                                expiry_wait=40)
             finally:
                 server.shutdown()
                 thread.join()

@@ -355,3 +355,22 @@ def test_preflight_failure_preserves_merged_artifact(tmp_path, monkeypatch):
         assert db.conn.execute("SELECT COUNT(*) FROM verifications WHERE tier='L2'").fetchone()[0] == 1
     finally:
         db.close()
+
+
+def test_demo_tolerates_slow_client_after_draft(monkeypatch):
+    import time
+    from proofmesh import smoke
+
+    original = smoke.Client.call
+    delayed = []
+
+    def slow_client(self, tool, **kwargs):
+        result = original(self, tool, **kwargs)
+        if tool == "verify_draft" and not kwargs.get("expect_error") and not delayed:
+            delayed.append(True)
+            time.sleep(1.2)
+        return result
+
+    monkeypatch.setattr(smoke.Client, "call", slow_client)
+    merged = smoke.run_smoke("mock", exercise_expiry=True)
+    assert delayed and merged["status"] == "MERGED"

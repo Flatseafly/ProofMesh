@@ -552,7 +552,8 @@ class Verifier(VerificationChecks):
                 return dict(status="GUARD_REJECTED", errors=issues, diagnostic="", axioms={},
                             compiler_checked=False, compiler_invoked=False)
         if self.backend != "lean":
-            return dict(status="NOT_RUN", errors=[], diagnostic="", axioms={}, compiler_checked=False)
+            return dict(status="NOT_RUN", errors=[], diagnostic="", axioms={},
+                        compiler_checked=False, compiler_invoked=False)
         start = time.monotonic()
         observed = {"compiler_invoked": False}
         if not reviewed_source:
@@ -651,8 +652,15 @@ class Verifier(VerificationChecks):
                     diagnostic, truncated = self._read_bounded_output(output)
                 except OSError:
                     diagnostic, truncated = "", True
-                observed.update(status="ERROR" if observed["compiler_invoked"] else "ENV_BLOCKED",
-                                exit_code=None, diagnostic=diagnostic, axioms={}, axiom_report_issues={})
+                if observed["compiler_invoked"]:
+                    errors, _, _ = self._module_result(
+                        diagnostic, None, None, audit_targets, observed,
+                        truncated=stream_truncated or truncated,
+                    )
+                    observed["status"] = "ERROR"
+                    return [str(exc), *errors], False, None
+                observed.update(status="ENV_BLOCKED", exit_code=None, diagnostic=diagnostic,
+                                axioms={}, axiom_report_issues={})
                 if stream_truncated or truncated:
                     observed["diagnostic_truncated"] = True
                 return [str(exc)], False, None

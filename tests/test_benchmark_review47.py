@@ -100,18 +100,18 @@ def test_non_wait4_timeout_kills_child_and_finishes_diagnostics(tmp_path):
     parent = ("import subprocess, sys, time; "
               "subprocess.Popen([sys.executable, '-S', '-c', sys.argv[1], sys.argv[2]]); "
               "print('parent-ready', flush=True); time.sleep(12)")
-    start = time.monotonic()
     with (tmp_path / "output.log").open("wb+") as output:
         with pytest.raises(subprocess.TimeoutExpired):
             verifier_module.run_compiler([sys.executable, "-S", "-c", parent, child, str(marker)],
                                          output=output, cwd=tmp_path, timeout=4, local=False,
                                          max_output_bytes=4096)
+        timed_out_at = time.monotonic()
         output.seek(0)
         log = output.read()
-    assert time.monotonic() - start < 8, "timeout waited for an inherited stdout handle"
     assert b"parent-ready" in log and b"child-ready" in log
     # Measure from the child's own readiness, not the parent's startup.
     child_ready = float(log.split(b"child-ready ", 1)[1].splitlines()[0])
+    assert timed_out_at < child_ready + 8, "timeout waited for an inherited stdout handle"
     time.sleep(max(0, child_ready + 8.5 - time.monotonic()))
     assert not marker.exists()
 
@@ -200,3 +200,51 @@ def test_compiler_io_error_preserves_invocation(monkeypatch, started):
     assert result["exit_code"] is None
     assert not result["compiler_checked"]
     assert result["diagnostic"] == ("partial diagnostic\n" if started else "")
+
+
+@pytest.mark.parametrize("origin", ["historical_external", "local_lean"])
+@pytest.mark.parametrize("status, attempts, invoked", [
+    ("NOT_RUN", 0, False),
+    ("COMPILE_FAILED", 1, True),
+    ("AUDIT_FAILED", 1, True),
+    ("TIMEOUT", 1, True),
+    ("RESOURCE_LIMIT", 1, True),
+    ("ROOT_MISSING", 1, True),
+    ("CONTRACT_MISMATCH", 1, True),
+    ("SEMANTIC_REVIEW_REQUIRED", 1, True),
+])
+def test_receipt_status_invocation_consistency(origin, status, attempts, invoked):
+    _, row = _reference_receipt()
+    row.update(origin=origin, status=status, mathematical_target_passed=False,
+               exit_code=1 if status == "COMPILE_FAILED" else None,
+               verification_attempts=attempts, compiler_invoked=invoked,
+               axioms={}, verified_parts=[])
+    assert benchmark.validate_record(row, benchmark.REGISTRY, None)["status"] == status
+    for flag in (not invoked, None, 0, 1):
+        with pytest.raises(ValueError, match="requires compiler_invoked"):
+            benchmark.validate_record(dict(row, compiler_invoked=flag), benchmark.REGISTRY, None)
+    for count in (1 - attempts, True, None):
+        with pytest.raises(ValueError, match="compiler invocations"):
+            benchmark.validate_record(dict(row, verification_attempts=count), benchmark.REGISTRY, None)
+    del row["compiler_invoked"]
+    benchmark.validate_record(row, benchmark.REGISTRY, None)
+
+
+def test_io_error_retains_partial_axiom_reports(monkeypatch):
+    def compiler(command, *, on_invoke, output, **_):
+        on_invoke(command)
+        output.write(b"'good' depends on axioms: [propext]\r\n"
+                     b"'bad' depends on axioms: [sorryAx]\r\n"
+                     b"'ambiguous' does not depend on any axioms\n"
+                     b"'ambiguous' does not depend on any axioms\n")
+        raise OSError("pipe read failed")
+
+    monkeypatch.setattr(verifier_module, "run_compiler", compiler)
+    verifier = Verifier(backend="lean", l1_sandbox="none", unsafe_host_l1=True)
+    result = verifier.verify_module("theorem root : True := True.intro", allowed_imports=[],
+                                    declarations=["good", "bad", "ambiguous", "missing"])
+    assert result["status"] == "ERROR" and result["compiler_invoked"] is True
+    assert result["exit_code"] is None and not result["compiler_checked"]
+    assert result["errors"][0] == "pipe read failed"
+    assert result["axioms"] == {"good": ["propext"], "bad": ["sorryAx"]}
+    assert result["axiom_report_issues"] == {"bad": "unapproved", "ambiguous": "ambiguous", "missing": "missing"}

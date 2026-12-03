@@ -339,11 +339,19 @@ def validate_record(row, registry, evidence_dir):
     passed = row.get("mathematical_target_passed", False)
     require(type(passed) is bool and (status == "STRICT_PASS") == passed,
             "STRICT_PASS and mathematical_target_passed disagree")
-    if status == "GUARD_REJECTED":
+    no_compile = status in {"GUARD_REJECTED", "NOT_RUN"}
+    compiled = status in {"COMPILE_FAILED", "AUDIT_FAILED", "TIMEOUT", "RESOURCE_LIMIT",
+                          "ROOT_MISSING", "CONTRACT_MISMATCH", "SEMANTIC_REVIEW_REQUIRED"}
+    if no_compile:
         require(type(row.get("verification_attempts")) is int and row["verification_attempts"] == 0,
-                "GUARD_REJECTED requires zero compiler invocations")
+                f"{status} requires zero compiler invocations")
         require("compiler_invoked" not in row or row["compiler_invoked"] is False,
-                "GUARD_REJECTED requires compiler_invoked=false when provided")
+                f"{status} requires compiler_invoked=false when provided")
+    if compiled:
+        require(type(row.get("verification_attempts")) is int and row["verification_attempts"] > 0,
+                f"verification attempts outside budget: {status} requires positive compiler invocations")
+        require("compiler_invoked" not in row or row["compiler_invoked"] is True,
+                f"{status} requires compiler_invoked=true when provided")
     if origin in REAL_ORIGINS:
         if origin == "historical_external" or passed:
             require(all(matches(DIGEST, row[key]) for key in ("candidate_sha256", "log_sha256")),
@@ -354,7 +362,7 @@ def validate_record(row, registry, evidence_dir):
             require(type(budget) is int and budget >= 1, "benchmark budget attempts must be positive")
         if origin == "historical_external" or passed or attempts is not None:
             require(type(budget) is int and budget >= 1, "benchmark budget attempts must be positive")
-            allow_zero = status == "GUARD_REJECTED" or (
+            allow_zero = no_compile or (
                 origin == "local_lean" and status == "ENV_BLOCKED" and row.get("compiler_invoked") is False
             )
             min_attempts = 0 if allow_zero else 1
