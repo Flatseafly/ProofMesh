@@ -45,7 +45,15 @@ def parse_json(data):
             reject_constant(value)
         return result
 
-    return json.loads(data, parse_constant=reject_constant, parse_float=finite_float)
+    def unique_keys(items):
+        result = {}
+        for key, value in items:
+            require(key not in result, f"duplicate JSON key: {key}")
+            result[key] = value
+        return result
+
+    return json.loads(data, parse_constant=reject_constant, parse_float=finite_float,
+                      object_pairs_hook=unique_keys)
 
 
 def read_json(path):
@@ -354,6 +362,8 @@ def evaluate(args, folder, manifest, manifest_hash):
         reports = outcome.get("axioms", {})
         if (successful_exit(outcome) and counts["errors"] == 0
                 and outcome.get("compiler_invoked") is True and audits <= reports.keys()
+                and outcome.get("launcher_invoked") is not False
+                and outcome.get("compiler_checked", True) is True
                 and all(set(uses) <= STANDARD_AXIOMS for uses in reports.values())
                 and strict_diagnostics_clear(outcome)):
             status = "STRICT_PASS"
@@ -408,6 +418,10 @@ def validate_record(row, registry, evidence_dir):
             require(not passed, "STRICT_PASS requires a launcher invocation")
             require(row.get("exit_code") is None and row.get("termination_signal") is None,
                     "launcher not invoked cannot have a process exit code or signal")
+    require(row.get("exit_code") is None or type(row["exit_code"]) is int,
+            "invalid process exit code")
+    for flag in ("compiler_checked", "diagnostic_truncated"):
+        require(flag not in row or type(row[flag]) is bool, f"invalid {flag}")
     if row.get("termination_signal") is not None:
         signum = row["termination_signal"]
         require(type(signum) is int and signum > 0 and type(row.get("exit_code")) is int
@@ -419,6 +433,10 @@ def validate_record(row, registry, evidence_dir):
                 f"{status} requires zero compiler invocations")
         require("compiler_invoked" not in row or row["compiler_invoked"] is False,
                 f"{status} requires compiler_invoked=false when provided")
+        require("launcher_invoked" not in row or row["launcher_invoked"] is False,
+                f"{status} requires launcher_invoked=false when provided")
+        require(row.get("exit_code") is None and row.get("termination_signal") is None,
+                f"{status} cannot have a process exit code or signal")
     if compiled and not unknown:
         require(type(row.get("verification_attempts")) is int and row["verification_attempts"] > 0,
                 f"verification attempts outside budget: {status} requires positive compiler invocations")
@@ -447,9 +465,17 @@ def validate_record(row, registry, evidence_dir):
         if "sequence" in row and row["sequence"] is not None:
             require(type(row["sequence"]) is int and 1 <= row["sequence"] <= row["budget"]["attempts"],
                     "submission sequence outside budget")
-        if status == "COMPILE_FAILED":
+        if origin == "local_lean" and attempts is not None:
+            require(type(attempts) is int and 0 <= attempts <= 1,
+                    "a local submission can invoke Lean at most once")
+        if status in {"COMPILE_FAILED", "ROOT_MISSING", "CONTRACT_MISMATCH", "SEMANTIC_REVIEW_REQUIRED"}:
             require(type(row.get("exit_code")) is int and row["exit_code"] > 0,
                     "compile failure requires a positive exit code")
+        if status == "AUDIT_FAILED":
+            require(successful_exit(row), "AUDIT_FAILED requires a successful compiler exit")
+        if status in {"ROOT_MISSING", "CONTRACT_MISMATCH", "SEMANTIC_REVIEW_REQUIRED"}:
+            require(not row.get("diagnostic_truncated", False),
+                    "precise failure classification requires complete diagnostics")
     axioms = row.get("axioms")
     if axioms is None:
         axioms = {}
@@ -466,6 +492,15 @@ def validate_record(row, registry, evidence_dir):
     require(all(name in axioms and set(axioms[name]) <= STANDARD_AXIOMS for name in parts),
             "verified parts require approved axiom reports")
     require(set(parts).isdisjoint(issues), "verified parts conflict with axiom report issues")
+    # A report is either absent/ambiguous, or present with a known axiom set.
+    # Legacy failure receipts can omit the issues map, but an explicit map
+    # must agree with the recorded observations in both directions.
+    if "axiom_report_issues" in row:
+        require(all((name not in axioms if issue in {"missing", "ambiguous"}
+                     else name in axioms and bool(set(axioms[name]) - STANDARD_AXIOMS))
+                    for name, issue in issues.items()), "axiom report issues conflict with observations")
+        require(all((set(uses) <= STANDARD_AXIOMS) or issues.get(name) == "unapproved"
+                    for name, uses in axioms.items()), "unapproved axioms must have an audit issue")
     # A zero-call record cannot contain observations from a Lean audit. This
     # applies to preflight failures and to other explicitly uninvoked states.
     no_audit = (no_compile or row.get("launcher_invoked") is False
@@ -473,12 +508,20 @@ def validate_record(row, registry, evidence_dir):
     if no_audit and not passed:
         require(not axioms and not parts and not issues,
                 "zero compiler invocations cannot have axiom observations, issues or verified parts")
+        require(not row.get("compiler_checked", False) and row.get("compiler_invocation_evidence") is None,
+                "zero compiler invocations cannot have compiler execution evidence")
+    if unknown:
+        require(not axioms and not parts and not any(issue != "missing" for issue in issues.values())
+                and not row.get("compiler_checked", False) and row.get("compiler_invocation_evidence") is None,
+                "observed compiler evidence conflicts with unknown invocation")
     if passed:
         require(origin in REAL_ORIGINS, "only real verifier records may claim STRICT_PASS")
         require("compiler_invoked" not in row or row["compiler_invoked"] is True,
                 "STRICT_PASS requires compiler_invoked=true when provided")
         require(successful_exit(row) and type(row.get("errors")) is int and row["errors"] == 0,
                 "STRICT_PASS requires successful compilation and zero errors")
+        require("compiler_checked" not in row or row["compiler_checked"] is True,
+                "STRICT_PASS requires compiler_checked=true when provided")
         require(strict_diagnostics_clear(row), "STRICT_PASS requires complete diagnostics and no axiom report issues")
         _, manifest, _ = load(registry, row["benchmark_id"])
         require(row["budget"]["attempts"] <= manifest["budget"]["attempts"], "strict record exceeds benchmark budget")
@@ -532,6 +575,8 @@ def validate_record(row, registry, evidence_dir):
                 "record differs from the axiom evidence")
         require("axiom_report_issues" not in row or issues == observed["axiom_report_issues"],
                 "record differs from the axiom report issues in the log")
+        require(not unknown or not any(issue != "missing" for issue in observed["axiom_report_issues"].values()),
+                "observed compiler evidence conflicts with unknown invocation")
         clean["axiom_report_issues"] = observed["axiom_report_issues"]
         clean["evidence_level"] = "files_checked"
     return clean

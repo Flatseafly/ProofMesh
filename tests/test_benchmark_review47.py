@@ -241,7 +241,8 @@ def test_compiler_io_error_preserves_invocation(monkeypatch, started):
 def test_receipt_status_invocation_consistency(origin, status, attempts, invoked):
     _, row = _reference_receipt()
     row.update(origin=origin, status=status, mathematical_target_passed=False,
-               exit_code=1 if status == "COMPILE_FAILED" else None,
+               exit_code=(0 if status == "AUDIT_FAILED" else 1 if status in {
+                   "COMPILE_FAILED", "ROOT_MISSING", "CONTRACT_MISMATCH", "SEMANTIC_REVIEW_REQUIRED"} else None),
                verification_attempts=attempts, compiler_invoked=invoked,
                axioms={}, verified_parts=[])
     assert benchmark.validate_record(row, benchmark.REGISTRY, None)["status"] == status
@@ -423,6 +424,7 @@ def test_environment_blocked_history_import_rejects_claimed_compilation(tmp_path
     {"diagnostic_truncated": True},
     {"diagnostic_truncated": 0},
     {"axiom_report_issues": None},
+    {"compiler_checked": False},
 ])
 def test_compare_rejects_incomplete_strict_diagnostics(tmp_path, origin, bad):
     _, row = _reference_receipt()
@@ -594,7 +596,7 @@ def test_files_checked_requires_accurate_axiom_issues(tmp_path, origin):
     assert benchmark.validate_record(dict(row, axiom_report_issues=expected), benchmark.REGISTRY,
                                      tmp_path)["axiom_report_issues"] == expected
     for issues in ({}, {**expected, bad: "missing"}, {k: v for k, v in expected.items() if k != "hiddenHelper"}):
-        with pytest.raises(ValueError, match="differs from the axiom report issues"):
+        with pytest.raises(ValueError, match="axiom report issues|unapproved axioms"):
             benchmark.validate_record(dict(row, axiom_report_issues=issues), benchmark.REGISTRY, tmp_path)
 
 
@@ -639,6 +641,12 @@ def test_verified_parts_cannot_overlap_axiom_issues(origin, issue):
     with pytest.raises(ValueError, match="verified parts conflict"):
         benchmark.validate_record(row, benchmark.REGISTRY, None)
     row["verified_parts"] = [second]
+    with pytest.raises(ValueError, match="axiom report issues conflict"):
+        benchmark.validate_record(row, benchmark.REGISTRY, None)
+    if issue == "unapproved":
+        row["axioms"][first] = ["sorryAx"]
+    else:
+        del row["axioms"][first]
     accepted = benchmark.validate_record(row, benchmark.REGISTRY, None)
     assert accepted["verified_parts"] == [second]
     assert accepted["axiom_report_issues"] == {first: issue}
@@ -893,3 +901,168 @@ def test_posix_group_cleanup_precedes_reaping(tmp_path, monkeypatch, local, mode
     assert exited is (mode == "normal")
     with pytest.raises(ChildProcessError):
         os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+
+
+@pytest.mark.parametrize("origin", ["historical_external", "local_lean"])
+@pytest.mark.parametrize("status", ["GUARD_REJECTED", "NOT_RUN", "ENV_BLOCKED"])
+def test_precompiler_receipt_state_matrix(origin, status):
+    _, row = _reference_receipt()
+    row.update(origin=origin, status=status, mathematical_target_passed=False,
+               verification_attempts=0, compiler_invoked=False, launcher_invoked=False,
+               exit_code=None, axioms={}, verified_parts=[])
+    for change in ({"launcher_invoked": True}, {"launcher_invoked": None}, {"exit_code": 0},
+                   {"exit_code": 1}, {"compiler_checked": True},
+                   {"compiler_invocation_evidence": "lean_marker"}):
+        with pytest.raises(ValueError):
+            benchmark.validate_record(dict(row, **change), benchmark.REGISTRY, None)
+    for name in ("compiler_invoked", "launcher_invoked", "exit_code"):
+        del row[name]
+    assert benchmark.validate_record(row, benchmark.REGISTRY, None)["verification_attempts"] == 0
+
+
+@pytest.mark.parametrize("origin", ["local_lean", "historical_external"])
+@pytest.mark.parametrize("status, code", [("AUDIT_FAILED", 0), ("COMPILE_FAILED", 1),
+                                           ("ROOT_MISSING", 1), ("CONTRACT_MISMATCH", 1),
+                                           ("SEMANTIC_REVIEW_REQUIRED", 1)])
+def test_compiler_failure_exit_state_matrix(origin, status, code):
+    _, row = _reference_receipt()
+    row.update(origin=origin, status=status, mathematical_target_passed=False,
+               exit_code=code, axioms={}, verified_parts=[])
+    assert benchmark.validate_record(row, benchmark.REGISTRY, None)["status"] == status
+    for wrong in (None, 1 - code, -9, True, "1"):
+        with pytest.raises(ValueError):
+            benchmark.validate_record(dict(row, exit_code=wrong), benchmark.REGISTRY, None)
+    if status in {"ROOT_MISSING", "CONTRACT_MISMATCH", "SEMANTIC_REVIEW_REQUIRED"}:
+        with pytest.raises(ValueError, match="complete diagnostics"):
+            benchmark.validate_record(dict(row, diagnostic_truncated=True), benchmark.REGISTRY, None)
+
+
+@pytest.mark.parametrize("origin", ["local_lean", "historical_external"])
+def test_unknown_invocation_does_not_claim_observed_compiler_evidence(origin):
+    _, row = _reference_receipt()
+    root = row["verified_parts"][0]
+    row.update(origin=origin, status="ERROR", mathematical_target_passed=False,
+               exit_code=1, launcher_invoked=True, compiler_invoked=None, verification_attempts=None,
+               verified_parts=[], axioms={})
+    assert benchmark.validate_record(dict(row, axiom_report_issues={root: "missing"}),
+                                     benchmark.REGISTRY, None)["compiler_invoked"] is None
+    for change in ({"axioms": {root: []}}, {"axiom_report_issues": {root: "ambiguous"}},
+                   {"compiler_checked": True}, {"compiler_invocation_evidence": "lean_marker"}):
+        with pytest.raises(ValueError, match="unknown invocation"):
+            benchmark.validate_record(dict(row, **change), benchmark.REGISTRY, None)
+
+
+def test_explicit_audit_issues_are_consistent_in_both_directions():
+    _, row = _reference_receipt()
+    root = row["verified_parts"][0]
+    row.update(status="COMPILE_FAILED", mathematical_target_passed=False, exit_code=1,
+               verified_parts=[], axioms={root: ["sorryAx"]})
+    assert benchmark.validate_record(row, benchmark.REGISTRY, None)["axioms"] == row["axioms"]
+    with pytest.raises(ValueError, match="unapproved axioms"):
+        benchmark.validate_record(dict(row, axiom_report_issues={}), benchmark.REGISTRY, None)
+    assert benchmark.validate_record(dict(row, axiom_report_issues={root: "unapproved"}),
+                                     benchmark.REGISTRY, None)["axioms"] == row["axioms"]
+
+
+def test_local_receipt_counts_one_invocation_not_cumulative_history():
+    _, row = _reference_receipt()
+    with pytest.raises(ValueError, match="at most once"):
+        benchmark.validate_record(dict(row, verification_attempts=2), benchmark.REGISTRY, None)
+    assert benchmark.validate_record(dict(row, origin="historical_external", verification_attempts=2),
+                                     benchmark.REGISTRY, None)["verification_attempts"] == 2
+
+
+def test_duplicate_json_keys_rejected_even_in_nested_metadata(tmp_path, capsys):
+    import json
+    _, row = _reference_receipt()
+    path = tmp_path / "record.json"
+    path.write_text(json.dumps(row)[:-1] + ', "extra": {"value": 0, "value": 1}}', encoding="utf-8")
+    assert benchmark.main(["compare", str(path)]) == 1
+    assert "duplicate JSON key" in json.loads(capsys.readouterr().out)["reason"]
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("guard", "GUARD_REJECTED"), ("preflight", "ENV_BLOCKED"),
+    ("spawn", "ENV_BLOCKED"), ("launcher_failure", "ERROR"),
+    ("timeout_dependency", "TIMEOUT"), ("timeout_lean", "TIMEOUT"),
+    ("signal", "ERROR"), ("io", "ERROR"), ("candidate", "COMPILE_FAILED"),
+    ("root", "ROOT_MISSING"), ("contract", "CONTRACT_MISMATCH"),
+    ("semantic", "SEMANTIC_REVIEW_REQUIRED"), ("truncated", "COMPILE_FAILED"),
+    ("audit", "AUDIT_FAILED"), ("success", "STRICT_PASS"),
+])
+def test_evaluator_receipt_roundtrips_through_consistency_and_evidence(tmp_path, monkeypatch, case, expected):
+    import argparse
+    folder, manifest, manifest_hash = benchmark.load(benchmark.REGISTRY, "LONG-B")
+    contract = manifest["contract"]
+    candidate = tmp_path / "candidate.lean"
+    candidate.write_text("theorem example_root : True := " + ("sorry" if case == "guard" else "True.intro") + "\n",
+                         encoding="utf-8")
+    roots, certificates = contract["roots"], contract["certificates"]
+
+    def probe(*_):
+        if case == "preflight":
+            raise ValueError("missing toolchain")
+        return {}
+
+    def compiler(command, *, output, on_invoke, on_truncate, **_):
+        if case == "spawn":
+            raise FileNotFoundError("missing executable")
+        on_invoke(command)
+        path = Path(command[-1])
+        lines = path.read_text(encoding="utf-8").splitlines()
+        root = next(i for i, line in enumerate(lines, 1) if line == f"#check _root_.{roots[0]}")
+        audit = next(i for i, line in enumerate(lines, 1) if line == f"#print axioms _root_.{roots[0]}")
+        cert = next(i for i, line in enumerate(lines, 1) if line.startswith("theorem exact_polynomial "))
+        candidate_line = next(i for i, line in enumerate(lines, 1) if line.startswith("theorem example_root "))
+        marker = f'"{verifier_module.LEAN_START_MARKER}" : String\n'
+        if case == "launcher_failure":
+            output.write(b"lake: unavailable dependency\n")
+            return 1, None
+        if case == "timeout_dependency":
+            output.write(b"/deps/Other.lean:1:1: error: dependency failed\n")
+            raise subprocess.TimeoutExpired(command, 1)
+        output.write(marker.encode())
+        if case == "timeout_lean":
+            raise subprocess.TimeoutExpired(command, 1)
+        if case == "signal":
+            return -9, None
+        if case == "io":
+            output.write(f"'{roots[0]}' does not depend on any axioms\n".encode())
+            raise OSError("pipe failed")
+        if case == "candidate":
+            output.write(f"{path}:{candidate_line}:1: error: unsolved goals\n".encode())
+            return 1, None
+        if case == "root":
+            output.write(f"{path}:{root}:1: error: unknown identifier\n{path}:{audit}:1: error: unknown constant\n".encode())
+            return 1, None
+        if case in {"contract", "semantic", "truncated"}:
+            message = "unknown identifier" if case == "semantic" else "type mismatch"
+            output.write(f"{path}:{cert}:1: error: {message}\n".encode())
+            if case == "truncated":
+                on_truncate()
+            return 1, None
+        for name in roots + certificates:
+            if case == "audit" and name == certificates[-1]:
+                output.write(f"'{name}' depends on axioms: [sorryAx]\n".encode())
+            else:
+                output.write(f"'{name}' does not depend on any axioms\n".encode())
+        return 0, None
+
+    monkeypatch.setattr(benchmark, "probe", probe)
+    monkeypatch.setattr(verifier_module, "run_compiler", compiler)
+    args = argparse.Namespace(action="run", candidate=candidate, sha256=benchmark.digest(candidate.read_bytes()),
+                              assets=None, config=None, input_profile="public_regression", run_dir=tmp_path / "run",
+                              project=tmp_path, lean_bin=None, trusted_host=True)
+    result = benchmark.evaluate(args, folder, manifest, manifest_hash)
+    assert result["status"] == expected
+    assert benchmark.validate_record(result, benchmark.REGISTRY, None)["status"] == expected
+    if case == "preflight":
+        return
+    receipt = args.run_dir / "LONG-B" / "1"
+    persisted = benchmark.read_json(receipt / "result.json")
+    assert benchmark.validate_record(persisted, benchmark.REGISTRY, None)["status"] == expected
+    (receipt / "candidate.lean").write_bytes(candidate.read_bytes())
+    persisted["evidence_files"] = {"candidate": "candidate.lean", "log": "lean.log"}
+    checked = benchmark.validate_record(persisted, benchmark.REGISTRY, receipt)
+    assert checked["evidence_level"] == "files_checked" and checked["status"] == expected
+    assert not checked["mathematical_success_certified"]

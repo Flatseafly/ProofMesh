@@ -838,7 +838,7 @@ class Verifier(VerificationChecks):
                     timed_out=True, truncated=stream_truncated or truncated,
                 )
                 self._observe_lean_invocation(diagnostic, observed)
-                return [str(exc), *errors], checked, peak
+                return [str(exc), *errors], checked and observed["compiler_invoked"] is True, peak
             if observed is not None:
                 diagnostic, truncated = self._read_bounded_output(output)
                 errors, checked, peak = self._module_result(
