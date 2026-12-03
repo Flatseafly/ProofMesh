@@ -652,6 +652,7 @@ class Verifier(VerificationChecks):
             source += "".join(f"#check _root_.{name}\n" for name in declarations)
             contract_start = source.count("\n") + 1
             source += trusted_suffix
+            contract_last = contract_start + len(trusted_suffix.splitlines()) - 1
         else:
             # Preserve the reference bytes as a prefix, including its embedded
             # audits, but always elaborate the evaluator's current contract.
@@ -662,12 +663,11 @@ class Verifier(VerificationChecks):
                 embedded_audit=declarations if reviewed_source else (),
             )
         if not reviewed_source and observed["status"] == "COMPILE_FAILED":
-            failures = [int(line) for line in re.findall(r"\.lean:(\d+):\d+: error(?=[:(])",
-                                                        observed["diagnostic"])]
-            if failures and min(failures) >= root_start:
-                if min(failures) < contract_start:
+            failures = self._candidate_errors(observed["diagnostic"], observed["requested_command"][-1])
+            if failures and all(root_start <= line <= contract_last for line, _ in failures):
+                if any(line < contract_start for line, _ in failures):
                     observed["status"] = "ROOT_MISSING"
-                elif re.search(r"(?i)type mismatch|application type mismatch", observed["diagnostic"]):
+                elif any(re.search(r"(?i)type mismatch", message) for _, message in failures):
                     observed.update(status="CONTRACT_MISMATCH", semantic_review="REQUIRED_FOR_ALTERNATE_ENCODING")
                 else:
                     observed["status"] = "SEMANTIC_REVIEW_REQUIRED"
@@ -805,6 +805,32 @@ class Verifier(VerificationChecks):
             return [], True, peak
 
     @staticmethod
+    def _candidate_errors(diagnostic, source_path):
+        """Locate errors in this invocation's source, not in dependency files.
+
+        A relative basename is also accepted because Lean may shorten its
+        input path. Mixed dependency errors are conservatively not reclassified.
+        """
+        normalized = diagnostic.replace("\r\n", "\n").replace("\r", "\n")
+        headers = list(re.finditer(
+            r"^(.+?\.lean):(\d+):(\d+): (error|warning|info)(?=[:(])", normalized, re.M))
+
+        def key(path):
+            path = path.replace("\\", "/")
+            return path.casefold() if os.name == "nt" else path
+
+        accepted = {key(source_path), key(source_path.replace("\\", "/").rsplit("/", 1)[-1])}
+        failures = []
+        for i, match in enumerate(headers):
+            if match[4] != "error":
+                continue
+            if key(match[1]) not in accepted:
+                return []
+            end = headers[i + 1].start() if i + 1 < len(headers) else len(normalized)
+            failures.append((int(match[2]), normalized[match.end():end]))
+        return failures
+
+    @staticmethod
     def _observe_lean_invocation(diagnostic, observed):
         """Record compiler evidence, not just successful spawning of Lake."""
         normalized = diagnostic.replace("\r\n", "\n").replace("\r", "\n")
@@ -855,8 +881,17 @@ class Verifier(VerificationChecks):
                 observed["axiom_report_issues"][name] = "unapproved"
                 errors.append(f"{name}: unapproved axioms: {', '.join(sorted(forbidden))}")
         if timed_out or code:
-            observed["status"] = "TIMEOUT" if timed_out else {124: "TIMEOUT", 137: "RESOURCE_LIMIT"}.get(code, "COMPILE_FAILED")
-            checked = bool(re.search(r"\.lean:\d+:\d+: error", normalized))
+            if code is not None and code < 0:
+                observed["termination_signal"] = -code
+            if timed_out or code == 124:
+                observed["status"] = "TIMEOUT"
+            elif code < 0 or code in (137, 143):
+                # Neither a direct signal nor a shell-style termination code
+                # establishes an out-of-memory or other resource-limit event.
+                observed["status"] = "ERROR"
+            else:
+                observed["status"] = "COMPILE_FAILED"
+            checked = observed["status"] != "ERROR" and bool(re.search(r"\.lean:\d+:\d+: error", normalized))
             return errors, checked, peak
         observed["status"] = "AUDIT_FAILED" if errors else "VERIFIED"
         return errors, True, peak

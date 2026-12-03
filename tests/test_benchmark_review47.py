@@ -300,7 +300,8 @@ def test_environment_blocked_zero_invocations(origin):
 @pytest.mark.parametrize("code, log, expected, invoked", [
     (1, b"lake: package unavailable\n", "ERROR", None),
     (124, b"lake: downloading\n", "TIMEOUT", None),
-    (137, b"", "RESOURCE_LIMIT", None),
+    (137, b"", "ERROR", None),
+    (-9, b"", "ERROR", None),
     (1, b"Proof.lean:2:1: error: invalid import\n", "COMPILE_FAILED", True),
     (0, b"'root' does not depend on any axioms\n", "VERIFIED", True),
     (0, b"lake finished\n", "ERROR", None),
@@ -393,7 +394,6 @@ def test_spaced_import_passes_real_guard_and_wrapper(monkeypatch, header):
     "  import  Secret.Module\ntheorem root : True := True.intro\n",
     "import  Mathlib Secret.Module\ntheorem root : True := True.intro\n",
     "import  Mathlib\ntheorem root : True := True.intro\n  import  Secret.Module\n",
-    "import  Mathlib\ntheorem root : True := True.intro\n-- import Mathlib\n",
 ])
 def test_spaced_import_does_not_weaken_guard(source):
     assert not check_lean_source(source, allowed_imports={"Mathlib"}).ok
@@ -414,3 +414,125 @@ def test_environment_blocked_history_import_rejects_claimed_compilation(tmp_path
     rejected = tmp_path / "rejected.json"
     assert benchmark.main(["import-history", str(path), "--output", str(rejected)]) == 1
     assert not rejected.exists()
+
+
+@pytest.mark.parametrize("origin", ["local_lean", "historical_external"])
+@pytest.mark.parametrize("bad", [
+    {"axiom_report_issues": {"root": "ambiguous"}},
+    {"diagnostic_truncated": True},
+    {"diagnostic_truncated": 0},
+    {"axiom_report_issues": None},
+])
+def test_compare_rejects_incomplete_strict_diagnostics(tmp_path, origin, bad):
+    _, row = _reference_receipt()
+    row.update(origin=origin)
+    path = tmp_path / "receipt.json"
+    benchmark.write_json(path, dict(row, **bad))
+    assert benchmark.main(["compare", str(path)]) == 1
+    benchmark.write_json(path, dict(row, axiom_report_issues={}, diagnostic_truncated=False))
+    assert benchmark.main(["compare", str(path)]) == 0
+
+
+def test_invalid_binding_serialization_does_not_poison_run_directory(tmp_path):
+    # json.loads accepts an overflowing exponent, even though the publisher
+    # deliberately rejects non-finite values.
+    import json
+    directory = tmp_path / "run"
+    with pytest.raises(ValueError):
+        benchmark.bind_run(directory, json.loads('{"cost": 1e400}'))
+    assert not (directory / ".binding").exists()
+    assert not (directory / "run.json").exists()
+    first = benchmark.bind_run(directory, {"cost": 1})
+    assert benchmark.bind_run(directory, {"cost": 1}) == first
+
+
+def test_failed_binding_publication_can_be_retried(tmp_path, monkeypatch):
+    directory = tmp_path / "run"
+    original = benchmark.publish_bytes
+
+    def failed_publish(*_):
+        assert (directory / ".binding").is_dir()
+        raise OSError("simulated publication failure")
+
+    monkeypatch.setattr(benchmark, "publish_bytes", failed_publish)
+    with pytest.raises(OSError, match="publication failure"):
+        benchmark.bind_run(directory, {"cost": 1})
+    assert not (directory / ".binding").exists()
+    assert not (directory / "run.json").exists()
+    monkeypatch.setattr(benchmark, "publish_bytes", original)
+    first = benchmark.bind_run(directory, {"cost": 2})
+    assert benchmark.bind_run(directory, {"cost": 2}) == first
+
+
+@pytest.mark.parametrize("code", [-9, -15, 137, 143])
+def test_unexplained_process_termination_is_not_proof_or_resource_failure(monkeypatch, code):
+    def compiler(command, *, output, on_invoke, **_):
+        on_invoke(command)
+        output.write(b"'root' depends on axioms: [propext]\n")
+        return code, None
+
+    monkeypatch.setattr(verifier_module, "run_compiler", compiler)
+    verifier = Verifier(backend="lean", l1_sandbox="none", unsafe_host_l1=True)
+    result = verifier.verify_module("theorem root : True := True.intro", declarations=["root"], allowed_imports=[])
+    assert result["status"] == "ERROR"
+    assert result["exit_code"] == code and result["compiler_invoked"] is True
+    assert not result["compiler_checked"]
+    assert result["axioms"] == {"root": ["propext"]}
+    if code < 0:
+        assert result["termination_signal"] == -code
+    else:
+        assert "termination_signal" not in result
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("dependency_only", "COMPILE_FAILED"),
+    ("same_basename_dependency", "COMPILE_FAILED"),
+    ("mixed_dependency", "COMPILE_FAILED"),
+    ("unrelated_warning", "SEMANTIC_REVIEW_REQUIRED"),
+    ("multiline_contract_error", "CONTRACT_MISMATCH"),
+    ("root_error", "ROOT_MISSING"),
+    ("candidate_error", "COMPILE_FAILED"),
+    ("certificate_audit_error", "COMPILE_FAILED"),
+])
+def test_contract_classification_uses_only_generated_source_diagnostics(monkeypatch, case, expected):
+    def compiler(command, *, output, on_invoke, **_):
+        on_invoke(command)
+        path = Path(command[-1])
+        lines = path.read_text(encoding="utf-8").splitlines()
+        contract = next(i for i, line in enumerate(lines, 1) if line.startswith("theorem cert"))
+        root = next(i for i, line in enumerate(lines, 1) if line.startswith("#check _root_.root"))
+        candidate = next(i for i, line in enumerate(lines, 1) if line.startswith("theorem root"))
+        audit = next(i for i, line in enumerate(lines, 1) if line.startswith("#print axioms"))
+        logs = {
+            "dependency_only": f"/dependency/Other.lean:{contract}:1: error: type mismatch\n",
+            "same_basename_dependency": f"/dependency/{path.name}:{contract}:1: error: type mismatch\n",
+            "mixed_dependency": (f"/dependency/Other.lean:{contract}:1: error: type mismatch\n"
+                                 f"{path}:{contract}:1: error: unknown identifier\n"),
+            "unrelated_warning": (f"{path}:{contract}:1: error: unknown identifier\n"
+                                  "/dependency/Other.lean:1:1: warning: type mismatch\n"),
+            "multiline_contract_error": f"{path}:{contract}:1: error:\nApplication type mismatch\n",
+            "root_error": f"{path}:{root}:1: error: unknown identifier\n",
+            "candidate_error": (f"{path}:{candidate}:1: error: unsolved goals\n"
+                                f"{path}:{contract}:1: error: type mismatch\n"),
+            "certificate_audit_error": f"{path}:{audit}:1: error: unknown identifier\n",
+        }
+        # Model the real trusted start marker, even when an error occurs in
+        # another file. The status below is about diagnostic location.
+        output.write((f'"{verifier_module.LEAN_START_MARKER}" : String\n' + logs[case]).encode())
+        return 1, None
+
+    monkeypatch.setattr(verifier_module, "run_compiler", compiler)
+    verifier = Verifier(backend="lean", l1_sandbox="none", unsafe_host_l1=True)
+    result = verifier.verify_module("theorem root : True := True.intro", declarations=["root"],
+                                    allowed_imports=[], trusted_suffix="theorem cert : True := by trivial\n",
+                                    certificates=["cert"])
+    assert result["status"] == expected
+
+
+def test_import_word_in_comments_preserves_existing_goldbach_policy():
+    # The shared Goldbach guard deliberately rejects the word 'import' even
+    # in trailing comments (see tests/test_guard.py). Do not silently relax
+    # that policy as part of a benchmark-only maintenance change.
+    source = "import  Mathlib\ntheorem root : True := True.intro\n-- import Mathlib\n"
+    guard = check_lean_source(source, allowed_imports={"Mathlib"})
+    assert not guard.ok and guard.imports == ["Mathlib"]

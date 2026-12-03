@@ -47,12 +47,16 @@ def json_bytes(payload):
 
 
 def publish_json(path, payload):
+    publish_bytes(path, json_bytes(payload))
+
+
+def publish_bytes(path, data):
     path = path.resolve()
     temp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     staged = Path(temp.name)
     try:
         with temp:
-            temp.write(json_bytes(payload))
+            temp.write(data)
         staged.replace(path)
     finally:
         staged.unlink(missing_ok=True)
@@ -194,17 +198,27 @@ def reserve(directory, limit):
 
 
 def bind_run(directory, binding):
+    # Serialize before claiming the directory, so invalid configuration never
+    # leaves an initialization marker behind.
+    data = json_bytes(dict(run_id=uuid.uuid4().hex, binding=binding))
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "run.json"
+    marker = directory / ".binding"
     try:
-        (directory / ".binding").mkdir()
+        marker.mkdir()
     except FileExistsError:
         deadline = time.monotonic() + 2
         while not path.is_file() and time.monotonic() < deadline:
             time.sleep(0.05)
         require(path.is_file(), "run initialization incomplete: use a new run directory")
     else:
-        publish_json(path, dict(run_id=uuid.uuid4().hex, binding=binding))
+        try:
+            publish_bytes(path, data)
+        except BaseException:
+            # Only the marker owner may remove it, and never after publication.
+            if not path.exists():
+                marker.rmdir()
+            raise
     saved = read_json(path)
     require(saved["binding"] == binding, "run identity changed: use a new run directory")
     return saved["run_id"]
@@ -241,6 +255,13 @@ def experiment_config(path):
     require(all(dep in graph for deps in graph.values() for dep in deps), "unknown decomposition dependency")
     tuple(TopologicalSorter(graph).static_order())
     return config
+
+
+def strict_diagnostics_clear(record):
+    # Missing fields are allowed for old receipts. Explicit evidence must be
+    # unambiguous: no audit issues and no truncated diagnostics.
+    return (record.get("axiom_report_issues", {}) == {}
+            and record.get("diagnostic_truncated", False) is False)
 
 
 def evaluate(args, folder, manifest, manifest_hash):
@@ -312,7 +333,7 @@ def evaluate(args, folder, manifest, manifest_hash):
         if (outcome.get("exit_code") == 0 and counts["errors"] == 0
                 and outcome.get("compiler_invoked") is True and audits <= reports.keys()
                 and all(set(uses) <= STANDARD_AXIOMS for uses in reports.values())
-                and not outcome.get("axiom_report_issues") and not outcome.get("diagnostic_truncated")):
+                and strict_diagnostics_clear(outcome)):
             status = "STRICT_PASS"
             run["mathematical_target_passed"] = True
             run["verified_parts"] = contract["roots"]
@@ -394,8 +415,8 @@ def validate_record(row, registry, evidence_dir):
             require(type(row["sequence"]) is int and 1 <= row["sequence"] <= row["budget"]["attempts"],
                     "submission sequence outside budget")
         if status == "COMPILE_FAILED":
-            require(type(row.get("exit_code")) is int and row["exit_code"] != 0,
-                    "compile failure requires a nonzero exit code")
+            require(type(row.get("exit_code")) is int and row["exit_code"] > 0,
+                    "compile failure requires a positive exit code")
     axioms = row.get("axioms")
     if axioms is None:
         axioms = {}
@@ -414,6 +435,7 @@ def validate_record(row, registry, evidence_dir):
         require(type(row.get("exit_code")) is int and row["exit_code"] == 0
                 and type(row.get("errors")) is int and row["errors"] == 0,
                 "STRICT_PASS requires successful compilation and zero errors")
+        require(strict_diagnostics_clear(row), "STRICT_PASS requires complete diagnostics and no axiom report issues")
         _, manifest, _ = load(registry, row["benchmark_id"])
         require(row["budget"]["attempts"] <= manifest["budget"]["attempts"], "strict record exceeds benchmark budget")
         contract = manifest["contract"]

@@ -55,7 +55,8 @@ def test_toolchain_mismatch(tmp_path, monkeypatch):
     (0, "'root' depends on axioms: [propext, extra]", "AUDIT_FAILED"),
     (0, "'other' does not depend on any axioms", "AUDIT_FAILED"),
     (124, "partial diagnostic", "TIMEOUT"),
-    (137, "", "RESOURCE_LIMIT"),
+    (137, "", "ERROR"),
+    (-9, "", "ERROR"),
     (0, "'root' depends on axioms: [propext, Quot.sound]", "VERIFIED"),
 ])
 def test_verifier_module_outcomes(code, output, status):
