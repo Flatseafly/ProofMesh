@@ -1,0 +1,3 @@
+task.md text eol=lf
+contract.lean text eol=lf
+benchmark.json text eol=lf

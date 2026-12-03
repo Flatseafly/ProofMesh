@@ -24,6 +24,9 @@ proofmesh-mcp-stdio = "proofmesh.mcp_stdio:main"
 [tool.setuptools.packages.find]
 include = ["proofmesh*"]
 
+[tool.setuptools.package-data]
+proofmesh = ["benchmark_data/*/*.json", "benchmark_data/*/*.md", "benchmark_data/*/*.lean"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

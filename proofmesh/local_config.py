@@ -214,7 +214,7 @@ def add_l1_options(parser):
     parser.add_argument("--unsafe-host-l1", action=argparse.BooleanOptionalAction, default=None)
 
 
-def build_lean_env(lean_bin=None, *, base_env=None, temp_home=None):
+def build_lean_env(lean_bin=None, *, base_env=None, temp_home=None, include_git=False):
     host = os.environ if base_env is None else base_env
     home = str(temp_home or tempfile.gettempdir())
     env = dict(CACHE_ENV, HOME=home)
@@ -231,6 +231,10 @@ def build_lean_env(lean_bin=None, *, base_env=None, temp_home=None):
         lake = shutil.which("lake", path=host.get("PATH", os.defpath))
         if lake and str(Path(lake).absolute().parent) not in dirs:
             lean_bin = Path(lake).absolute().parent
+    if include_git:
+        git = shutil.which("git", path=host.get("PATH", os.defpath))
+        if git:
+            dirs.append(str(Path(git).absolute().parent))
     if lean_bin:
         dirs.insert(0, str(lean_bin))
     env["PATH"] = os.pathsep.join(dict.fromkeys(d for d in dirs if d))

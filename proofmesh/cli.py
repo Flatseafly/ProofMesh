@@ -715,6 +715,9 @@ def main(argv=None):
         return server.main(argv[1:])
     if argv and argv[0] == "import-gap":
         return import_gap.main(argv[1:])
+    if argv and argv[0] == "benchmark":
+        from . import benchmark
+        return benchmark.main(argv[1:])
     parser = argparse.ArgumentParser(prog="proofmesh", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("verifier-worker", help="run an outbound verifier worker")
@@ -736,6 +739,7 @@ def main(argv=None):
     p.add_argument("--target-module")
     p.add_argument("--allow-import", action="append", default=[])
     p.set_defaults(run=verifier_check)
+    commands.add_parser("benchmark", help="run local formalization benchmarks")
     p = commands.add_parser("upgrade", help="check or install a trusted ProofMesh release")
     p.add_argument("--url", help="Host base URL for version discovery")
     p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
